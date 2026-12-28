@@ -4,6 +4,7 @@
 "launch_at_login" = "Oturum Açıldığında Aç";
 "departure_confirmation_time" = "Uzaklaşmayı Doğrulama Süresi";
 "lock_rssi" = "Kilitleme Eşiği (RSSI)";
+"name_match" = "Ad eşleşmesi";
 "not_detected" = "Sinyal tespit edilemedi";
 "notification_device_away" = "Aygıt uzakta";
 "notification_locked" = "\"%@\", %@ tarafından kilitlendi.";

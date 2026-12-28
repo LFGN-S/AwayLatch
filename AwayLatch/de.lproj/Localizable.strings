@@ -4,6 +4,7 @@
 "launch_at_login" = "Bei der Anmeldung öffnen";
 "departure_confirmation_time" = "Bestätigungszeit für Abwesenheit";
 "lock_rssi" = "Sperrschwelle (RSSI)";
+"name_match" = "Namensübereinstimmung";
 "not_detected" = "Kein Signal entdeckt";
 "notification_device_away" = "Gerät ist entfernt";
 "notification_locked" = "„%@“ wurde von %@ gesperrt.";

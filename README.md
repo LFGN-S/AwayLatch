@@ -23,11 +23,13 @@ Allow Bluetooth access on first launch. Notification access lets AwayLatch repor
 
 Open **Devices to Monitor** in the menu bar and select one or more nearby devices. The menu shows devices macOS reports as paired by default. Turn on **Include Other Nearby Devices** to find additional devices. Selected devices stay at the top of the list when their signal is missing.
 
+“Name match” means one nearby device shares a name with one entry in the paired list. This is a hint. AwayLatch stores your selection by Bluetooth UUID. If several devices share a name, turn on **Include Other Nearby Devices** and use the short IDs to tell them apart.
+
 Menus follow the preferred languages in macOS, with English as the fallback.
 
 ## Build from source
 
-The project was tested with Xcode 27.2.
+The project was tested with Xcode 27.2 and 27.3.
 
 1. Clone the repository and open the project.
 
@@ -43,11 +45,13 @@ The project was tested with Xcode 27.2.
 
 Each device is monitored independently. Once AwayLatch has detected a selected device nearby, that device can trigger a lock when its signal stays weak or goes missing.
 
-For nearby devices monitored through Bluetooth advertisements, AwayLatch opens a scan every quarter of the departure confirmation time. Each scan ends as soon as all those devices have a qualifying reading. A full window with no qualifying reading counts as one failure for that device. The window length comes from observed broadcasts.
+For nearby devices monitored through Bluetooth advertisements, AwayLatch opens a scan every quarter of the departure confirmation time. Each scan ends as soon as all those devices have a qualifying reading. A full window with no qualifying reading counts as one failure for that device. AwayLatch estimates the window from successive broadcasts during continuous scanning. The wait for the first broadcast is excluded.
 
 After three consecutive failures for the same device, AwayLatch scans continuously through the deadline. The deadline is measured from the **start of the first failed scan**. A qualifying reading resets that device’s confirmation. With a 120-second setting, the three sampled scans start 30 seconds apart.
 
 AwayLatch uses continuous monitoring when the setting is too short to fit the sampled scans and final check. Monitoring pauses while the Mac is locked, asleep, or automatic locking is disabled. Opening the device submenu starts continuous discovery.
+
+If the screen saver fails to start or macOS hasn’t confirmed the lock after about two seconds, AwayLatch waits one second and checks again. It retries once if the screen is still unlocked and a device that triggered the request is still away and monitored. Simultaneous departures share one request. AwayLatch sends one notification after macOS confirms the lock.
 
 ## Settings
 

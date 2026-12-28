@@ -4,6 +4,7 @@
 "launch_at_login" = "登录时启动";
 "departure_confirmation_time" = "离开确认时间";
 "lock_rssi" = "锁屏信号阈值";
+"name_match" = "名称匹配";
 "not_detected" = "未检测到信号";
 "notification_device_away" = "设备已远离";
 "notification_locked" = "「%@」已由「%@」锁定。";

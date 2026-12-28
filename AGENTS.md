@@ -5,7 +5,7 @@
 ### 1. 核心应用 (`AwayLatch/`)
 - `AppDelegate.swift`: **核心协调器**。负责应用生命周期、菜单栏 UI 管理、用户通知触发以及退出鉴权逻辑。
 - `BLE.swift`: **蓝牙执行引擎**。封装了 `CBCentralManager`，负责设备扫描、信号监测（RSSI）、自动距离判断及锁定触发。
-- `LEDeviceInfo.swift`: 从 macOS 的 BLE 记录中读取设备名称、地址与配对状态。
+- `LEDeviceInfo.swift`: 读取 macOS 配对列表并为设备菜单提供名称匹配提示和同名设备标识。监控对象由用户选择的 BLE UUID 确定。
 - `appleDeviceNames.swift`: 设备型号映射表。将蓝牙广播中的硬件标识符转换为可读的设备名称（如 "iPhone 15 Pro"）。
 
 ### 2. 资源与本地化

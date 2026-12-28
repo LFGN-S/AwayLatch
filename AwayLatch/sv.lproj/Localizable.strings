@@ -4,6 +4,7 @@
 "launch_at_login" = "Öppna vid inloggning";
 "departure_confirmation_time" = "Bekräftelsetid vid frånvaro";
 "lock_rssi" = "Låströskel (RSSI)";
+"name_match" = "Matchande namn";
 "not_detected" = "Ingen enhet upptäcktes";
 "notification_device_away" = "Enheten är borta";
 "notification_locked" = "\"%@\" har låsts av %@.";

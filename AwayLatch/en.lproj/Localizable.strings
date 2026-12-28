@@ -4,6 +4,7 @@
 "launch_at_login" = "Open at Login";
 "departure_confirmation_time" = "Departure Confirmation Time";
 "lock_rssi" = "Lock Threshold (RSSI)";
+"name_match" = "Name match";
 "not_detected" = "Signal not detected";
 "notification_device_away" = "Device is away";
 "notification_locked" = "\"%@\" has been locked by \"%@\".";

@@ -1,5 +1,8 @@
 import Foundation
 @preconcurrency import CoreBluetooth
+import OSLog
+
+private let bleLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "io.github.lfgn-s.awaylatch", category: "Bluetooth")
 
 private let DeviceInformation = CBUUID(string: "180A")
 private let ManufacturerName = CBUUID(string: "2A29")
@@ -15,33 +18,12 @@ class Device: NSObject {
     var advData: Data?
     var rssi: Int = 0
     fileprivate var lastSeenAt: TimeInterval = 0
-    var macAddr: String?
-    var blName: String?
     var localName: String?
-    private(set) var isPaired = false
-
-    fileprivate func refreshIdentity(using lookup: BluetoothDeviceLookup) {
-        let info = lookup.info(for: uuid)
-        isPaired = info.isPaired
-        macAddr = info.macAddr
-        blName = info.name
-    }
 
     override var description: String {
         get {
-            if let pName = peripheral?.name {
-                if blName == nil || (blName == "iPhone" || blName == "iPad") {
-                    blName = pName
-                }
-            }
-            if let name = blName, name != "iPhone", name != "iPad" {
-                return name
-            }
-            if let name = localName, name.count > 0, name != "iPhone" && name != "iPad" {
-                return name
-            }
-            if let pName = peripheral?.name, pName.count > 0, pName != "iPhone" && pName != "iPad" {
-                return pName
+            for name in [peripheral?.name, localName].compactMap({ $0 }) {
+                if !name.isEmpty, name != "iPhone", name != "iPad" { return name }
             }
             if let manu = manufacture {
                 if let mod = model {
@@ -73,12 +55,6 @@ class Device: NSObject {
                     }
                 }
             }
-            if let name = blName {
-                return name
-            }
-            if let mac = macAddr {
-                return mac // better than uuid
-            }
             return uuid.description
         }
     }
@@ -88,11 +64,15 @@ class Device: NSObject {
     }
 }
 
+enum DepartureReason: String {
+    case lost, away
+}
+
 @MainActor
 protocol BLEDelegate: AnyObject {
     func deviceDiscovered(_ device: Device)
     func monitoringDidChange()
-    func deviceDidLeave(_ uuid: UUID, reason: String)
+    func deviceDidLeave(_ uuid: UUID, reason: DepartureReason)
 }
 
 @MainActor
@@ -140,11 +120,12 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var centralMgr: CBCentralManager!
     private(set) var devices: [UUID: Device] = [:]
     private var discoveryExpiryTimer: Timer?
-    private var deviceLookup = BluetoothDeviceLookup()
     weak var delegate: BLEDelegate?
     private var scanMode = false
     private(set) var monitoredUUIDs: Set<UUID> = []
     private(set) var nearbyUUIDs: Set<UUID> = []
+    // A qualifying return cancels a pending retry even below the stronger arming threshold.
+    private(set) var departedUUIDs: Set<UUID> = []
     private(set) var monitoredRSSI: [UUID: Int] = [:]
     private(set) var suspended = false
     private(set) var screenLocked = false
@@ -153,6 +134,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         didSet {
             guard lockRSSI != oldValue else { return }
             nearbyUUIDs.removeAll()
+            departedUUIDs.removeAll()
             monitoredRSSI.removeAll()
             latestRSSIs.removeAll()
             lastSignals.removeAll()
@@ -214,10 +196,16 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         activeModeTimers.removeValue(forKey: uuid)?.invalidate()
         connectionTimers.removeValue(forKey: uuid)?.invalidate()
         lastReadAtMap.removeValue(forKey: uuid)
-        if let peripheral = monitoredPeripherals[uuid], peripheral.state != .disconnected {
-            centralMgr.cancelPeripheralConnection(peripheral)
+        if lastConnectAttemptAt[uuid] != nil, let peripheral = monitoredPeripherals[uuid] {
+            cancelConnectionIfNeeded(peripheral)
         }
         resumeContinuousScanning()
+    }
+
+    private func cancelConnectionIfNeeded(_ peripheral: CBPeripheral) {
+        guard centralMgr.state == .poweredOn,
+              peripheral.state == .connecting || peripheral.state == .connected else { return }
+        centralMgr.cancelPeripheralConnection(peripheral)
     }
 
     private func updateScanning() {
@@ -268,15 +256,8 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         resumeContinuousScanning()
     }
 
-    func refreshDeviceIdentities() {
-        deviceLookup = BluetoothDeviceLookup()
-        for device in devices.values {
-            device.refreshIdentity(using: deviceLookup)
-        }
-    }
-
-    func deviceInfo(for uuid: UUID) -> LEDeviceInfo {
-        deviceLookup.info(for: uuid)
+    func knownName(for uuid: UUID) -> String? {
+        devices[uuid]?.description ?? monitoredPeripherals[uuid]?.name
     }
 
     func stopScanning() {
@@ -312,6 +293,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let shouldMonitor = canScan && lockRSSI != LOCK_DISABLED && !monitoredUUIDs.isEmpty
         if isMonitoring != shouldMonitor {
             isMonitoring = shouldMonitor
+            bleLog.notice("Monitoring enabled=\(shouldMonitor) devices=\(self.monitoredUUIDs.count) locked=\(self.screenLocked) suspended=\(self.suspended)")
             if shouldMonitor {
                 startWatchdog()
             } else {
@@ -344,10 +326,12 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         lastSignals.removeValue(forKey: uuid)
         activeModeTimers.removeValue(forKey: uuid)?.invalidate()
         connectionTimers.removeValue(forKey: uuid)?.invalidate()
-        if let peripheral = monitoredPeripherals.removeValue(forKey: uuid), centralMgr.state == .poweredOn {
-            centralMgr.cancelPeripheralConnection(peripheral)
+        if let peripheral = monitoredPeripherals.removeValue(forKey: uuid),
+           !noConnectUUIDs.contains(uuid), lastConnectAttemptAt[uuid] != nil {
+            cancelConnectionIfNeeded(peripheral)
         }
         nearbyUUIDs.remove(uuid)
+        departedUUIDs.remove(uuid)
         monitoredRSSI.removeValue(forKey: uuid)
         latestRSSIs.removeValue(forKey: uuid)
         lastReadAtMap.removeValue(forKey: uuid)
@@ -376,7 +360,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             for uuid in advertisementTargets {
                 latestRSSIs.removeValue(forKey: uuid)
             }
-            NSLog("AwayLatch: Resumed continuous scanning")
+            bleLog.notice("Continuous scan resumed. Discovery=\(self.scanMode) pending=\(self.confirmations.count)")
         }
         // Re-evaluate after the current Bluetooth callback finishes processing its reading.
         scheduleConfirmationCheck(at: ProcessInfo.processInfo.systemUptime)
@@ -405,7 +389,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         // The last two segments must fit the third sample and two windows of continuous listening.
         guard samplingInterval - window >= 2, 3 * window <= 2 * samplingInterval else { return }
 
-        NSLog("AwayLatch: Sampling for up to %.1f seconds every %.1f seconds", window, samplingInterval)
+        bleLog.notice("Sampling started. Window=\(window)s interval=\(self.samplingInterval)s")
         startSample(at: now, window: window)
     }
 
@@ -450,6 +434,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 var confirmation = confirmations[uuid] ?? Confirmation(startedAt: startedAt, window: window)
                 confirmation.failedSamples += 1
                 confirmations[uuid] = confirmation
+                bleLog.notice("Sample missed. Device=\(uuid.uuidString, privacy: .private(mask: .hash)) round=\(confirmation.failedSamples) window=\(window)s")
             }
             let nextSampleAt = startedAt + samplingInterval
             if now >= nextSampleAt || confirmations.values.contains(where: { $0.failedSamples >= Self.sampledRounds }) {
@@ -486,6 +471,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         MainActor.assumeIsolated {
+            bleLog.notice("Bluetooth state=\(central.state.rawValue)")
             refreshMonitoring()
         }
     }
@@ -500,16 +486,17 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         return samples.reduce(0, +) / samples.count
     }
 
-    private func recordDeparture(_ uuid: UUID, reason: String) {
+    private func recordDeparture(_ uuid: UUID, reason: DepartureReason) {
         confirmations.removeValue(forKey: uuid)
         advertisementTimings.removeValue(forKey: uuid)
-        if reason == "lost" {
+        if reason == .lost {
             lastSignals.removeValue(forKey: uuid)
             monitoredRSSI.removeValue(forKey: uuid)
             latestRSSIs.removeValue(forKey: uuid)
         }
         // Only a device that was confirmed nearby can generate a departure.
         if nearbyUUIDs.remove(uuid) != nil, isMonitoring, canScan {
+            departedUUIDs.insert(uuid)
             if scanPhase != .continuous {
                 resumeContinuousScanning()
             }
@@ -531,7 +518,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
         var nextCheck: TimeInterval?
         var countdown: Int?
-        var departures: [(UUID, String)] = []
+        var departures: [(UUID, DepartureReason)] = []
         func checkAgain(at time: TimeInterval) {
             nextCheck = min(nextCheck ?? time, time)
         }
@@ -560,6 +547,9 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 let silenceAt = listeningSince + window
                 silent = now >= silenceAt
                 if silent {
+                    if confirmations[uuid] == nil {
+                        bleLog.notice("Signal missing. Device=\(uuid.uuidString, privacy: .private(mask: .hash)) window=\(window)s")
+                    }
                     var confirmation = confirmations[uuid] ?? Confirmation(startedAt: silenceAt, window: window)
                     confirmation.weakSince = nil
                     confirmations[uuid] = confirmation
@@ -576,7 +566,9 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 if !silent, now < deadline { checkAgain(at: silenceAt) }
             }
             if now >= deadline {
-                departures.append((uuid, silent ? "lost" : "away"))
+                let elapsed = now - (confirmations[uuid]?.startedAt ?? now)
+                bleLog.notice("Departure confirmed. Device=\(uuid.uuidString, privacy: .private(mask: .hash)) silent=\(silent) elapsed=\(elapsed)s")
+                departures.append((uuid, silent ? .lost : .away))
             } else {
                 let remaining = Int(ceil(deadline - now))
                 countdown = min(countdown ?? remaining, remaining)
@@ -603,35 +595,41 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let becameNearby = rssi >= nearbyThreshold && nearbyUUIDs.insert(uuid).inserted
         if becameNearby {
             latestRSSIs.removeValue(forKey: uuid)
+            bleLog.notice("Device confirmed nearby. Device=\(uuid.uuidString, privacy: .private(mask: .hash))")
         }
 
         let estimatedRSSI = getEstimatedRSSI(uuid: uuid, rssi: rssi)
         monitoredRSSI[uuid] = estimatedRSSI
-        // Learn broadcast intervals while scanning continuously. An early stop only measures
-        // the wait for the first qualifying reading, so keep the calibrated window for sampling.
-        if scanPhase == .continuous, noConnectUUIDs.contains(uuid), rssi >= nearbyThreshold, let scanStartedAt {
-            let gap = now - max(previousSignal ?? scanStartedAt, scanStartedAt)
-            advertisementTimings[uuid, default: AdvertisementTiming()].record(gap: gap, at: now)
+        let returned = (becameNearby || estimatedRSSI >= lockRSSI) && departedUUIDs.remove(uuid) != nil
+        // Time spent waiting for the first packet is not an advertising interval.
+        if !becameNearby, scanPhase == .continuous, noConnectUUIDs.contains(uuid), rssi >= nearbyThreshold,
+           let scanStartedAt, let previousSignal, previousSignal >= scanStartedAt {
+            advertisementTimings[uuid, default: AdvertisementTiming()].record(gap: now - previousSignal, at: now)
         }
         if nearbyUUIDs.contains(uuid) {
             let isSamplingAdvertisement = if case .sampling = scanPhase { lastReadAtMap[uuid] == nil } else { false }
             let checkingSample = isSamplingAdvertisement || (confirmations[uuid]?.failedSamples ?? 0) > 0
             let qualifiesByAverage = estimatedRSSI >= lockRSSI && (!checkingSample || (latestRSSIs[uuid]?.count ?? 0) >= 2)
             if rssi >= nearbyThreshold || qualifiesByAverage {
-                confirmations.removeValue(forKey: uuid)
+                if let cancelled = confirmations.removeValue(forKey: uuid) {
+                    bleLog.notice("Signal recovered. Device=\(uuid.uuidString, privacy: .private(mask: .hash)) elapsed=\(now - cancelled.startedAt)s")
+                }
                 if isSamplingAdvertisement, qualifiedInWindow.insert(uuid).inserted,
                    advertisementTargets.intersection(nearbyUUIDs).isSubset(of: qualifiedInWindow) {
                     advanceScanPhase(at: now)
                 }
             } else if !checkingSample {
                 var confirmation = confirmations[uuid] ?? Confirmation(startedAt: now, window: windowLength(for: uuid, at: now))
+                if confirmations[uuid] == nil {
+                    bleLog.notice("Weak signal. Device=\(uuid.uuidString, privacy: .private(mask: .hash)) window=\(confirmation.window)s")
+                }
                 if confirmation.weakSince == nil || now - (previousSignal ?? now) >= confirmation.window {
                     confirmation.weakSince = now
                 }
                 confirmations[uuid] = confirmation
             }
         }
-        checkConfirmations(at: now, statusChanged: becameNearby)
+        checkConfirmations(at: now, statusChanged: becameNearby || returned)
         considerSampling(at: now)
     }
 
@@ -674,7 +672,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
         guard p.state == .disconnected && centralMgr.state == .poweredOn else { return }
         lastConnectAttemptAt[uuid] = now
-        print("Connecting \(uuid)")
+        bleLog.debug("Connecting device=\(uuid.uuidString, privacy: .private(mask: .hash))")
         centralMgr.connect(p, options: nil)
         connectionTimers[uuid]?.invalidate()
         let timer = Timer(timeInterval: 60, repeats: false) { [weak self] _ in
@@ -682,7 +680,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 guard let self else { return }
                 self.connectionTimers.removeValue(forKey: uuid)
                 guard self.monitoredPeripherals[uuid]?.state == .connecting else { return }
-                print("Connection timeout \(uuid)")
+                bleLog.warning("Connection timeout. Device=\(uuid.uuidString, privacy: .private(mask: .hash))")
                 self.monitorAdvertisements(uuid: uuid, retryAfter: 300)
             }
         }
@@ -732,7 +730,6 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 device = discovered
             } else {
                 device = Device(uuid: uuid)
-                device.refreshIdentity(using: deviceLookup)
                 devices[uuid] = device
             }
             device.peripheral = peripheral
@@ -753,7 +750,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             let uuid = peripheral.identifier
             guard isMonitoring, monitoredPeripherals[uuid] === peripheral,
                   !noConnectUUIDs.contains(uuid) else {
-                centralMgr.cancelPeripheralConnection(peripheral)
+                cancelConnectionIfNeeded(peripheral)
                 return
             }
             peripheral.delegate = self
@@ -772,7 +769,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     {
         MainActor.assumeIsolated {
             guard isMonitoring, monitoredPeripherals[peripheral.identifier] === peripheral else { return }
-            print("Failed to connect \(peripheral.identifier): \(error?.localizedDescription ?? "unknown")")
+            bleLog.warning("Connection failed. Device=\(peripheral.identifier.uuidString, privacy: .private(mask: .hash)) code=\((error as NSError?)?.code ?? 0)")
             monitorAdvertisements(uuid: peripheral.identifier, retryAfter: 300)
         }
     }
@@ -817,7 +814,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 let lastRead = self.lastReadAtMap[uuid] ?? startedAt
                 let readTimeout = min(10, self.confirmationTime / 2)
                 if Date().timeIntervalSince1970 > lastRead + readTimeout {
-                    print("Falling back to advertisement monitoring \(uuid)")
+                    bleLog.warning("RSSI reads timed out. Resuming advertisement monitoring.")
                     self.monitorAdvertisements(uuid: uuid, retryAfter: 300)
                 } else if peripheral.state == .connected {
                     peripheral.readRSSI()
@@ -901,7 +898,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     private func watchdogCheck() {
         guard shouldScan, !centralMgr.isScanning else { return }
-        print("[Watchdog] Scan not running, restarting...")
+        bleLog.warning("Watchdog restarting interrupted scan")
         restartInterruptedScan()
     }
 

@@ -4,6 +4,7 @@
 "launch_at_login" = "ログイン時に開く";
 "departure_confirmation_time" = "離席確認時間";
 "lock_rssi" = "ロックのしきい値（RSSI）";
+"name_match" = "名前が一致";
 "not_detected" = "信号未検出";
 "notification_device_away" = "デバイスが Mac から離れました";
 "notification_locked" = "「%@」は%@によってロックされました。";

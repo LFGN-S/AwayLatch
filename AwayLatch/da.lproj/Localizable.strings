@@ -4,6 +4,7 @@
 "launch_at_login" = "Åbn ved login";
 "departure_confirmation_time" = "Bekræftelsestid ved fravær";
 "lock_rssi" = "Signalgrænse for låsning (RSSI)";
+"name_match" = "Navnesammenfald";
 "not_detected" = "Signal ikke fundet";
 "notification_device_away" = "Enheden er væk";
 "notification_locked" = "\"%@\" er blevet låst af %@.";
