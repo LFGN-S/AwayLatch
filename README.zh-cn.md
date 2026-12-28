@@ -1,12 +1,33 @@
 # AwayLatch
 
-AwayLatch 是一个 macOS 菜单栏工具，在监控的蓝牙低功耗设备离开时锁定 Mac。Apple Watch、iPhone 等设备都可以作为监控对象。解锁可以使用 macOS 自带的 Apple Watch 解锁功能。
+AwayLatch 是一个 macOS 菜单栏工具，在监控的蓝牙低功耗设备离开时锁定 Mac。Apple Watch、iPhone 等设备都可以作为监控对象。
 
 [English](README.md)
 
+## 安装
+
+需要支持蓝牙低功耗的 Mac 和 macOS 15.6 或更高版本。
+
+1. 从 [GitHub Releases](https://github.com/LFGN-S/AwayLatch/releases) 下载 `AwayLatch-macOS.zip`。
+2. 解压 ZIP，把 `AwayLatch.app` 拖到「应用程序」，然后双击打开。
+
+### 首次打开时的 Gatekeeper 提示
+
+下载包使用本机签名（ad hoc），未经 Apple 公证。首次打开时，macOS 可能提示无法验证开发者，或 Apple 无法检查 App 是否包含恶意软件。
+
+如果你确认下载包来自本项目的 GitHub Releases 且未被修改，关闭提示，然后前往「系统设置」→「隐私与安全性」，在「安全性」下点按「仍要打开」。按系统提示认证并确认打开。该按钮在尝试打开后约一小时内可用，授权只针对该 App。 [Apple 官方说明](https://support.apple.com/zh-cn/102445)
+
+## 使用
+
+首次启动时允许蓝牙访问。允许通知后，AwayLatch 可以告知是哪台设备触发了锁屏。
+
+打开菜单栏中的「监控设备」，勾选一台或多台附近设备。菜单默认列出 macOS 报告的已配对设备。打开「显示其他附近设备」可以查找更多设备。已选设备信号丢失时仍会显示在列表顶部。
+
+菜单跟随 macOS 的首选语言，默认回退到英文。
+
 ## 从源码构建
 
-需要支持蓝牙低功耗的 Mac 和 macOS 15.6 或更高版本。工程已在 Xcode 27.2 上验证。
+工程已在 Xcode 27.2 上验证。
 
 1. 克隆仓库并打开工程。
 
@@ -16,10 +37,7 @@ AwayLatch 是一个 macOS 菜单栏工具，在监控的蓝牙低功耗设备离
    open AwayLatch.xcodeproj
    ```
 
-2. 选择 **AwayLatch** 方案和 **My Mac**，然后选择 **Product → Run**。首次启动时允许蓝牙访问。允许通知后，AwayLatch 可以告知是哪台设备触发了锁屏。
-3. 打开菜单栏中的「监控设备」，勾选一台或多台附近设备。菜单默认列出 macOS 报告的已配对设备。打开「显示其他附近设备」可以查找更多设备。已选设备信号丢失时仍会显示在列表顶部。
-
-菜单跟随 macOS 的首选语言，默认回退到英文。
+2. 选择 **AwayLatch** 方案和 **My Mac**，然后选择 **Product → Run**。
 
 ## 锁屏逻辑
 
@@ -44,9 +62,19 @@ AwayLatch 是一个 macOS 菜单栏工具，在监控的蓝牙低功耗设备离
 
 先退出并移除 BLELock，再打开 AwayLatch。AwayLatch 首次启动时会导入已选设备和锁屏设置。macOS 可能会再次请求蓝牙和通知权限。
 
-## 签名
+## 打包发布版
 
-Debug 和 Release 均使用本机临时签名（ad hoc），并启用 Hardened Runtime。用这套配置即可在本机编译和运行。要分发可下载的应用，请用自己的 **Developer ID Application** 身份签名，并提交 Apple 公证。 [Apple 公证指南](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+在仓库根目录运行以下命令。Release 使用工程内的 ad hoc 签名，生成支持 Apple 芯片和 Intel 的通用版本。
+
+```sh
+xcodebuild -project AwayLatch.xcodeproj -scheme AwayLatch \
+  -configuration Release -destination 'generic/platform=macOS' \
+  -derivedDataPath build/DerivedData 'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO build &&
+ditto -c -k --norsrc --qtn --keepParent \
+  build/DerivedData/Build/Products/Release/AwayLatch.app build/AwayLatch-macOS.zip
+```
+
+将 `build/AwayLatch-macOS.zip` 上传为 GitHub Release 附件。
 
 ## 致谢与许可证
 

@@ -1,12 +1,33 @@
 # AwayLatch
 
-AwayLatch locks your Mac when a monitored Bluetooth Low Energy device moves away. It runs in the menu bar and works with devices such as an Apple Watch or iPhone. Use the macOS Apple Watch setting for unlocking.
+AwayLatch locks your Mac when a monitored Bluetooth Low Energy device moves away. It runs in the menu bar and works with devices such as an Apple Watch or iPhone.
 
 [简体中文](README.zh-cn.md)
 
+## Install
+
+You need a Mac with Bluetooth Low Energy support and macOS 15.6 or later.
+
+1. Download `AwayLatch-macOS.zip` from [GitHub Releases](https://github.com/LFGN-S/AwayLatch/releases).
+2. Unzip it, move `AwayLatch.app` to Applications, and double-click the app.
+
+### Gatekeeper on first launch
+
+The app uses ad hoc signing and hasn’t been notarized by Apple. On first launch, macOS may say that the developer can’t be verified or that Apple can’t check the app for malicious software.
+
+If you’re sure the ZIP came from this project’s GitHub Releases and hasn’t been modified, dismiss the alert and go to **System Settings → Privacy & Security**. Under **Security**, click **Open Anyway**, authenticate if prompted, and confirm that you want to open the app. The button is available for about an hour after you try to open the app. macOS saves the exception for this app. [Apple Support](https://support.apple.com/en-us/102445)
+
+## Using AwayLatch
+
+Allow Bluetooth access on first launch. Notification access lets AwayLatch report which device triggered a lock.
+
+Open **Devices to Monitor** in the menu bar and select one or more nearby devices. The menu shows devices macOS reports as paired by default. Turn on **Include Other Nearby Devices** to find additional devices. Selected devices stay at the top of the list when their signal is missing.
+
+Menus follow the preferred languages in macOS, with English as the fallback.
+
 ## Build from source
 
-You need a Mac with Bluetooth Low Energy support and macOS 15.6 or later. The project was tested with Xcode 27.2.
+The project was tested with Xcode 27.2.
 
 1. Clone the repository and open the project.
 
@@ -16,10 +37,7 @@ You need a Mac with Bluetooth Low Energy support and macOS 15.6 or later. The pr
    open AwayLatch.xcodeproj
    ```
 
-2. Select the **AwayLatch** scheme and **My Mac**, then choose **Product → Run**. Allow Bluetooth access on first launch. Notification access lets AwayLatch report which device triggered a lock.
-3. Open **Devices to Monitor** in the menu bar and select one or more nearby devices. The menu shows devices macOS reports as paired by default. Turn on **Include Other Nearby Devices** to find additional devices. Selected devices stay at the top of the list when their signal is missing.
-
-Menus follow the preferred languages in macOS, with English as the fallback.
+2. Select the **AwayLatch** scheme and **My Mac**, then choose **Product → Run**.
 
 ## How locking works
 
@@ -44,9 +62,19 @@ AwayLatch uses continuous monitoring when the setting is too short to fit the sa
 
 Quit and remove BLELock before opening AwayLatch. AwayLatch imports selected devices and lock settings on first launch. macOS may ask for Bluetooth and notification access again.
 
-## Signing
+## Package a release
 
-Debug and Release use local ad hoc signing with Hardened Runtime enabled. Anyone can build and run the project locally with this configuration. To distribute a downloadable app, sign with your own **Developer ID Application** identity and submit the app for Apple notarization. [Apple’s notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+Run these commands from the repository root. The Release configuration uses the project’s ad hoc signing and builds a universal app for Apple silicon and Intel Macs.
+
+```sh
+xcodebuild -project AwayLatch.xcodeproj -scheme AwayLatch \
+  -configuration Release -destination 'generic/platform=macOS' \
+  -derivedDataPath build/DerivedData 'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO build &&
+ditto -c -k --norsrc --qtn --keepParent \
+  build/DerivedData/Build/Products/Release/AwayLatch.app build/AwayLatch-macOS.zip
+```
+
+Upload `build/AwayLatch-macOS.zip` as a GitHub Release asset.
 
 ## Credits and license
 
