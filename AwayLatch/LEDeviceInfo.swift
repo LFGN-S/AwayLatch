@@ -6,13 +6,34 @@ struct LEDeviceInfo {
     let name: String
     let rssi: Int?
 
+    var connected = false
+
     @MainActor
-    static func pairedNames() -> [String] {
+    static func pairedDevices() -> [LEDeviceInfo] {
         let devices = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
-        return devices.compactMap { device -> String? in
-            let label = device.nameOrAddress?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return label?.isEmpty == false ? label : nil
-        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return uniquePaired(devices.map { ($0.addressString, $0.nameOrAddress ?? "", $0.isConnected()) })
+    }
+
+    // Some Macs return the same paired address twice. Never merge distinct devices
+    // by name or use a system address as a substitute for a Core Bluetooth UUID.
+    static func uniquePaired(_ rows: [(address: String?, name: String, connected: Bool)]) -> [LEDeviceInfo] {
+        var indices = [String: Int]()
+        var paired = [LEDeviceInfo]()
+        for row in rows {
+            let name = row.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+            let address = (row.address ?? "").uppercased().filter { $0 != "-" && $0 != ":" }
+            if address.count == 12, address.allSatisfy(\.isHexDigit),
+               address != "000000000000", address != "FFFFFFFFFFFF" {
+                if let i = indices[address] {
+                    if row.connected { paired[i].connected = true }
+                    continue
+                }
+                indices[address] = paired.count
+            }
+            paired.append(LEDeviceInfo(name: name, rssi: nil, connected: row.connected))
+        }
+        return paired.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private static func nameKey(_ name: String) -> String {

@@ -29,7 +29,7 @@ Menus follow the preferred languages in macOS, with English as the fallback.
 
 ## Build from source
 
-The project was tested with Xcode 27.2 and 27.3.
+Version 2.3.2 was built with Xcode 27.3. Quit any running copy of AwayLatch before testing another build.
 
 1. Clone the repository and open the project.
 
@@ -41,26 +41,49 @@ The project was tested with Xcode 27.2 and 27.3.
 
 2. Select the **AwayLatch** scheme and **My Mac**, then choose **Product → Run**.
 
-## How locking works
-
-Each device is monitored independently. Once AwayLatch has detected a selected device nearby, that device can trigger a lock when its signal stays weak or goes missing.
-
-For nearby devices monitored through Bluetooth advertisements, AwayLatch opens a scan every quarter of the departure confirmation time. Each scan ends as soon as all those devices have a qualifying reading. A full window with no qualifying reading counts as one failure for that device. AwayLatch estimates the window from successive broadcasts during continuous scanning. The wait for the first broadcast is excluded.
-
-After three consecutive failures for the same device, AwayLatch scans continuously through the deadline. The deadline is measured from the **start of the first failed scan**. A qualifying reading resets that device’s confirmation. With a 120-second setting, the three sampled scans start 30 seconds apart.
-
-AwayLatch uses continuous monitoring when the setting is too short to fit the sampled scans and final check. Monitoring pauses while the Mac is locked, asleep, or automatic locking is disabled. Opening the device submenu starts continuous discovery.
-
-If the screen saver fails to start or macOS hasn’t confirmed the lock after about two seconds, AwayLatch waits one second and checks again. It retries once if the screen is still unlocked and a device that triggered the request is still away and monitored. Simultaneous departures share one request. AwayLatch sends one notification after macOS confirms the lock.
-
 ## Settings
 
-| Option | What it controls |
+| Option | Behavior |
 | --- | --- |
-| Lock Threshold (RSSI) | Defaults to −70 dBm. Options range from −45 to −90 dBm in 5 dBm steps. Choose **Disable Automatic Locking** to pause departure locking. |
-| Departure Confirmation Time | Presets from 10 to 600 seconds. Continuous-only monitoring starts the timer when a weak or missing signal is detected. |
-| Lock with Screen Saver | Starts the screen saver. The macOS Lock Screen settings control when a password is required. |
-| Open at Login | Starts AwayLatch when you log in. |
+| Lock Threshold (RSSI) | Choose −60, −65, −70, −75, or −80 dBm. The default is −70 dBm. Values closer to zero require a stronger signal. The same menu includes **Disable Automatic Locking**. |
+| Departure Confirmation Time | Choose 10, 60, 120, 180, or 300 seconds. The default 10-second setting uses continuous scanning. Longer settings use sampled scans when possible. |
+| Lock with Screen Saver | Starts the screen saver. The macOS Lock Screen settings control when a password is required. Leave this off to request an immediate lock. |
+| Open at Login | Reflects the system’s registration status. If approval is pending, choose this item to open System Settings. |
+| Lock History | Review the last 14 days of automatic lock results or open the log folder in Finder. |
+
+Upgrades preserve selected devices, supported settings, and the disabled state. Other numeric settings move to the closest preset. Ties use the shorter time. For example, 90 seconds becomes 60, and 600 becomes 300.
+
+## Design
+
+### Device identity and signal sources
+
+[LEDeviceInfo.swift](AwayLatch/LEDeviceInfo.swift) uses system addresses in memory to remove duplicate pairing rows while keeping separate devices with the same name. [BLE.swift](AwayLatch/BLE.swift) merges advertisements and peripherals already connected to macOS by Core Bluetooth UUID, querying Device Information, Battery, and Human Interface services. Pairing addresses only deduplicate the system list. Monitoring always follows the selected UUID.
+
+Some mice stop advertising once connected. “Connected” describes the system link. A device needs a valid signal measurement to become ready. AwayLatch requests its own connection only for eligible peripherals the user selects. It reads connected RSSI every 2 seconds, allows 4.5 seconds before treating the signal as missing, and falls back to advertisements when reads time out. A paired row without a usable BLE identifier remains unavailable for selection.
+
+### Independent departure detection
+
+1. **Waiting for proximity.** At startup, after unlocking or waking, and on return, a single valid reading at or above the selected threshold makes a device ready. Both −70 and −62 dBm qualify at −70 dBm. Selecting a device alone never locks the Mac.
+2. **Ready.** AwayLatch smooths up to five recent readings and discards stale samples after a long gap. Under continuous monitoring, weak and missing signals share a confirmation period. Alternating between them cannot postpone the deadline indefinitely.
+3. **Recovery or departure.** A qualifying signal clears only that device’s pending departure. Any ready device can trigger a lock. Simultaneous departures share one request. Unlocking preserves all selections and resets readiness for each device. A device that remains absent cannot repeatedly trigger a lock.
+
+If A leaves and triggers a lock, B can trigger the next lock as soon as B qualifies after unlocking. When A returns and qualifies, both devices can independently trigger another lock.
+
+### Scanning and power
+
+When nearby signals are stable, each round starts a quarter of the confirmation time after the previous one. A 120-second setting gives 30-second intervals. Window estimates use advertisement gaps during continuous listening, excluding the wait for the first packet. An unusually long gap needs corroboration before it changes the estimate. A round may end early once every advertisement target qualifies. Devices that have yet to qualify share these windows for rediscovery. A brief return between windows may go undetected.
+
+Only ready devices accumulate misses. A full window without a qualifying reading counts as one miss. After three consecutive misses, continuous listening resumes. The deadline runs from the **start of the first missed round** for that device, with at least two windows of uninterrupted listening at the end. Sampled checks and their final confirmation accept a single strong reading of at least −60 dBm or a qualifying average of at least two readings. Initial readiness always uses the selected threshold.
+
+Continuous scanning is used during initial discovery, when the windows cannot fit, and while the device submenu is open. Scanning stops if all targets supply active readings. Menu rows use snapshots and request no extra scans for display updates. Locking, sleeping, switching away from the session, and disabling automatic locking pause background monitoring. The user can still open the device submenu for discovery while automatic locking is disabled.
+
+### System confirmation and local records
+
+[AppDelegate.swift](AwayLatch/AppDelegate.swift) coordinates monitoring, lock requests, and the menu. It distinguishes starting the screen saver from confirming a lock. If startup fails or the lock is unconfirmed after about 2 seconds, it rechecks 1 second later and retries at most once. It avoids restarting a running saver. Returning devices cancel their pending departures, and stopping monitoring cancels the request. A late system confirmation can arrive within 10 seconds for direct locks or 65 seconds for the screen saver. The app sends one success notification only after confirmation. “Lock Not Confirmed” means the deadline passed without confirmation.
+
+[ActivityLog.swift](AwayLatch/ActivityLog.swift) keeps local files in `AwayLatch/Logs` under the user’s Application Support directory. Diagnostic events use short per-process device identifiers. Lock history includes time, device labels, reason, result, and retry status. Both roll off after 14 days. Cleanup runs at launch, on wake, and when reading history. During monitoring it also uses the existing watchdog about once an hour. Expired records left while the app is closed are removed at next launch. AwayLatch does not upload these files. macOS manages its own unified log separately.
+
+Launching a duplicate leaves the existing instance in control. Quitting requires owner authentication, with an exception for shutdown and restart.
 
 ## Upgrading from BLELock
 

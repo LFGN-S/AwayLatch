@@ -1,11 +1,10 @@
 import Cocoa
 import LocalAuthentication
-import OSLog
 import Quartz
 import ServiceManagement
 import UserNotifications
 
-private let appLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "io.github.lfgn-s.awaylatch", category: "Application")
+private let appLog = ActivityLog(category: "Application")
 
 func t(_ key: String) -> String {
     NSLocalizedString(key, comment: "")
@@ -21,13 +20,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private struct LockRequest {
         var departures: [Departure] // Empty only for the manual debug action.
+        let usingSaver: Bool
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var expiresAt: TimeInterval { startedAt + (usingSaver ? 65 : 10) }
+        var waiting = false
         var submitted = false
         var retried = false
     }
 
     private static let screenDidLock = Notification.Name("com.apple.screenIsLocked")
     private static let screenDidUnlock = Notification.Name("com.apple.screenIsUnlocked")
-    private static let confirmationOptions = [10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600]
+    private static let confirmationOptions = [10, 60, 120, 180, 300]
     private static let confirmationKey = "departureConfirmationTime"
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let ble = BLE()
@@ -35,6 +38,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private let deviceMenu = NSMenu()
     private let lockRSSIMenu = NSMenu()
     private let confirmationMenu = NSMenu()
+    private let historyMenu = NSMenu()
+    private var loginItem: NSMenuItem?
+    private var loginError = false
     private let prefs = UserDefaults.standard
     private lazy var monitoringIcon = loadStatusIcon("StatusBarConnected")
     private lazy var waitingIcon = loadStatusIcon("StatusBarDisconnected")
@@ -55,12 +61,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }()
 
     private var deviceMenuItems: [UUID: NSMenuItem] = [:]
-    private var pairedMenuItems: [(name: String, item: NSMenuItem)] = []
+    private var pairedMenuItems: [(info: LEDeviceInfo, item: NSMenuItem)] = []
     private var listedDevices: [UUID: LEDeviceInfo] = [:]
     private var pairingRefreshTimer: Timer?
     private var deviceNames: [String: String] = [:]
     private var monitorMenuItem: NSMenuItem?
     private var isDeviceMenuOpen = false
+    private var wakeTimer: Timer?
+    private var sleeping = false
+    private var activeSession = true
+    private var authenticatingQuit = false
     private var isQuittingValidated = false
     private var isSystemPoweringOff = false
     private var pendingLock: LockRequest?
@@ -70,6 +80,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     static func main() {
         if let bundleIdentifier = Bundle.main.bundleIdentifier {
+            // Leave the existing, authenticated instance in control of Bluetooth.
+            let current = NSRunningApplication.current
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+            if others.contains(where: {
+                $0.processIdentifier != current.processIdentifier && !$0.isTerminated &&
+                ($0.isFinishedLaunching || $0.processIdentifier < current.processIdentifier)
+            }) { return }
             migratePreferences(.standard, from: "com.shawnrain.BLELock", to: bundleIdentifier)
         }
         let application = NSApplication.shared
@@ -87,6 +104,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === mainMenu {
             updateScreenState(isScreenLocked())
+            refreshLoginItem()
+            ActivityLog.maintain()
         } else if menu === deviceMenu {
             if !isDeviceMenuOpen {
                 rebuildDeviceMenu()
@@ -107,7 +126,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if menu === deviceMenu {
+        if menu === historyMenu {
+            loadHistory()
+        } else if menu === deviceMenu {
             isDeviceMenuOpen = true
             ble.startScanning()
         }
@@ -132,14 +153,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         pairedMenuItems.removeAll()
         listedDevices.removeAll()
 
+        let connected = ble.connectedPeripherals()
+        let connectedIDs = Set(connected.map(\.identifier))
         let selected = ble.monitoredUUIDs.sorted {
             let comparison = name(for: $0).localizedStandardCompare(name(for: $1))
             return comparison == .orderedSame ? $0.uuidString < $1.uuidString : comparison == .orderedAscending
         }
         for uuid in selected {
-            let device = LEDeviceInfo(name: name(for: uuid), rssi: ble.monitoredRSSI[uuid])
+            let device = LEDeviceInfo(name: name(for: uuid), rssi: ble.monitoredRSSI[uuid], connected: connectedIDs.contains(uuid))
             let item = NSMenuItem()
-            configureDeviceItem(item, uuid: uuid, name: device.name, rssi: device.rssi)
+            configureDeviceItem(item, uuid: uuid, name: device.name, info: device)
             item.state = .on
             listedDevices[uuid] = device
             deviceMenuItems[uuid] = item
@@ -152,25 +175,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         showAllButton.state = showAllNearbyDevices ? .on : .off
         deviceMenu.addItem(showAllItem)
 
-        for label in LEDeviceInfo.pairedNames() {
-            let item = NSMenuItem(title: deviceTitle(label, rssi: nil), action: nil, keyEquivalent: "")
+        for info in LEDeviceInfo.pairedDevices() {
+            let item = NSMenuItem(title: deviceTitle(info.name, info: info), action: nil, keyEquivalent: "")
             item.isEnabled = false
-            pairedMenuItems.append((label, item))
+            pairedMenuItems.append((info, item))
             deviceMenu.addItem(item)
         }
+        for p in connected where !ble.monitoredUUIDs.contains(p.identifier) {
+            let name = p.name.flatMap { $0.isEmpty ? nil : $0 } ?? p.identifier.uuidString
+            updateNearbyDevice(p.identifier, info: LEDeviceInfo(name: name, rssi: nil, connected: true))
+        }
         for device in ble.devices.values.sorted(by: { $0.rssi > $1.rssi }) where !ble.monitoredUUIDs.contains(device.uuid) {
-            updateNearbyDevice(device, name: device.description)
+            updateNearbyDevice(device.uuid, info: LEDeviceInfo(name: device.displayName, rssi: device.rssi,
+                                                              connected: connectedIDs.contains(device.uuid)))
         }
         updatePairingRows()
     }
 
-    private func deviceTitle(_ name: String, rssi: Int?) -> String {
-        let reading = rssi.map { "\($0) dBm" } ?? t("not_detected")
-        return "\(name) · \(reading)"
+    private func deviceTitle(_ name: String, info: LEDeviceInfo, selected: UUID? = nil) -> String {
+        var parts = [name]
+        if info.connected { parts.append(t("device_connected")) }
+        if let rssi = info.rssi {
+            parts.append(String(format: t("signal_value"), rssi))
+        } else {
+            parts.append(t(info.connected ? "no_reading" : "not_detected"))
+        }
+        if let selected, ble.isMonitoring {
+            parts.append(t(ble.nearbyUUIDs.contains(selected) ? "device_ready" : "waiting_nearby"))
+        }
+        return parts.joined(separator: " · ")
     }
 
-    private func configureDeviceItem(_ item: NSMenuItem, uuid: UUID, name: String, rssi: Int?) {
-        let title = deviceTitle(name, rssi: rssi)
+    private func configureDeviceItem(_ item: NSMenuItem, uuid: UUID, name: String, info: LEDeviceInfo) {
+        let title = deviceTitle(name, info: info, selected: ble.monitoredUUIDs.contains(uuid) ? uuid : nil)
         if item.title != title { item.title = title }
         if item.representedObject as? String != uuid.uuidString {
             item.action = #selector(selectDevice(_:))
@@ -181,16 +218,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @discardableResult
-    private func updateNearbyDevice(_ device: Device, name: String) -> Bool {
-        let uuid = device.uuid
-        let snapshot = LEDeviceInfo(name: name, rssi: device.rssi)
-        if let previous = listedDevices[uuid], previous.name == name, previous.rssi != nil {
+    private func updateNearbyDevice(_ uuid: UUID, info snapshot: LEDeviceInfo) -> Bool {
+        if let previous = listedDevices[uuid], previous.name == snapshot.name,
+           previous.connected == snapshot.connected, previous.rssi != nil || snapshot.rssi == nil {
             return false
         }
         listedDevices[uuid] = snapshot
         let existing = deviceMenuItems[uuid]
         let item = existing ?? NSMenuItem()
-        configureDeviceItem(item, uuid: uuid, name: snapshot.name, rssi: snapshot.rssi)
+        configureDeviceItem(item, uuid: uuid, name: snapshot.name, info: snapshot)
         if existing == nil {
             item.isHidden = true
             deviceMenuItems[uuid] = item
@@ -203,16 +239,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         pairingRefreshTimer?.invalidate()
         pairingRefreshTimer = nil
         let selected = ble.monitoredUUIDs
-        let hints = LEDeviceInfo.nameHints(paired: pairedMenuItems.map(\.name), nearby: listedDevices)
+        let hints = LEDeviceInfo.nameHints(paired: pairedMenuItems.map(\.info.name), nearby: listedDevices)
         for (index, row) in pairedMenuItems.enumerated() {
-            if let uuid = hints.rows[index], let device = listedDevices[uuid] {
+            if let uuid = hints.rows[index], var device = listedDevices[uuid] {
+                device.connected = row.info.connected || device.connected
                 let label = "\(device.name) · \(t("name_match"))"
-                configureDeviceItem(row.item, uuid: uuid, name: label, rssi: device.rssi)
+                configureDeviceItem(row.item, uuid: uuid, name: label, info: device)
                 row.item.isHidden = selected.contains(uuid)
             } else {
                 row.item.isHidden = false
                 if row.item.representedObject != nil {
-                    row.item.title = deviceTitle(row.name, rssi: nil)
+                    row.item.title = deviceTitle(row.info.name, info: row.info)
                     row.item.action = nil
                     row.item.representedObject = nil
                     row.item.isEnabled = false
@@ -225,7 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             item.isHidden = !selected.contains(uuid) && (!showAll || matched.contains(uuid))
             if !item.isHidden, let device = listedDevices[uuid] {
                 let label = hints.duplicates.contains(uuid) ? "\(device.name) · \(uuid.uuidString.prefix(8))" : device.name
-                configureDeviceItem(item, uuid: uuid, name: label, rssi: device.rssi)
+                configureDeviceItem(item, uuid: uuid, name: label, info: device)
             }
         }
     }
@@ -233,7 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func deviceDiscovered(_ device: Device) {
         let isSelected = ble.monitoredUUIDs.contains(device.uuid)
         guard isSelected || isDeviceMenuOpen else { return }
-        let label = device.description
+        let label = device.displayName
         if isSelected {
             let identifier = device.uuid.uuidString
             if label != identifier, deviceNames[identifier] != label {
@@ -241,7 +278,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 prefs.set(deviceNames, forKey: "selectedDeviceNames")
             }
         }
-        guard isDeviceMenuOpen, updateNearbyDevice(device, name: label), pairingRefreshTimer == nil else { return }
+        guard isDeviceMenuOpen else { return }
+        let snapshot = LEDeviceInfo(name: label, rssi: device.rssi, connected: listedDevices[device.uuid]?.connected == true)
+        guard updateNearbyDevice(device.uuid, info: snapshot), pairingRefreshTimer == nil else { return }
         // Nearby advertisements can arrive in bursts while AppKit is tracking the menu.
         let timer = Timer(timeInterval: 0.1, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -268,7 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             deviceNames.removeValue(forKey: identifier)
         } else {
             selected.insert(uuid)
-            if let label = ble.devices[uuid]?.description, label != identifier {
+            if let label = listedDevices[uuid]?.name ?? ble.devices[uuid]?.displayName, label != identifier {
                 deviceNames[identifier] = label
             }
         }
@@ -289,8 +328,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             symbol = "lock.fill"
             monitoring = false
         } else if pendingLock != nil {
-            title = t("locking_screen")
+            title = t(pendingLock?.waiting == true ? "waiting_lock" : "locking_screen")
             symbol = "clock"
+            monitoring = false
+        } else if ble.centralMgr.state == .unauthorized || ble.centralMgr.state == .poweredOff {
+            title = t(ble.centralMgr.state == .unauthorized ? "bluetooth_denied" : "bluetooth_off")
+            symbol = nil
             monitoring = false
         } else if ble.monitoredUUIDs.isEmpty {
             title = t("device_not_set")
@@ -309,7 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             symbol = nil
             monitoring = false
         } else if let seconds = ble.secondsUntilLock {
-            title = String(format: t("locking_in_seconds"), seconds)
+            title = String(format: t(seconds == 1 ? "locking_in_second" : "locking_in_seconds"), seconds)
             symbol = "clock"
             monitoring = true
         } else if failedLock != nil {
@@ -321,7 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             symbol = nil
             monitoring = false
         } else {
-            title = t("monitoring_devices")
+            title = String(format: t("monitoring_devices"), ble.nearbyUUIDs.count, ble.monitoredUUIDs.count)
             symbol = nil
             monitoring = true
         }
@@ -358,7 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             return
         }
         failedLock = nil
-        pendingLock = LockRequest(departures: departure.map { [$0] } ?? [])
+        pendingLock = LockRequest(departures: departure.map { [$0] } ?? [], usingSaver: prefs.bool(forKey: "screensaver"))
         attemptLock()
     }
 
@@ -383,9 +426,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private func attemptLock() {
         guard let request = pendingLock else { return }
-        let useSaver = prefs.bool(forKey: "screensaver")
+        let useSaver = request.usingSaver
         let reason = request.departures.first?.reason.rawValue ?? "manual"
-        appLog.notice("Requesting lock. Reason=\(reason, privacy: .public) saver=\(useSaver) retry=\(request.retried)")
+        appLog.notice("Requesting lock. Reason=\(reason) saver=\(useSaver) retry=\(request.retried)")
         // A distributed lock notification can arrive while the system call is in progress.
         pendingLock?.submitted = true
         if useSaver {
@@ -404,57 +447,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         guard pendingLock != nil else { return }
-        var attempts = 0
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
-                guard let self, self.lockCheckTimer === timer else {
-                    timer.invalidate()
-                    return
-                }
-                attempts += 1
-                if self.isScreenLocked() {
-                    self.updateScreenState(true)
-                } else if attempts >= 8 {
-                    self.lockAttemptFailed()
-                }
-            }
-        }
-        lockCheckTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        pollForLock(until: ProcessInfo.processInfo.systemUptime + 2)
         monitoringDidChange()
     }
 
-    private func lockAttemptFailed() {
+    private func scheduleLockCheck(after delay: TimeInterval, action: @escaping @MainActor @Sendable (AppDelegate) -> Void) {
         lockCheckTimer?.invalidate()
-        lockCheckTimer = nil
-        discardRecoveredDepartures()
-        guard let request = pendingLock else { return }
-        guard !request.retried, !request.departures.isEmpty else {
-            appLog.error("Lock not confirmed. No further retries.")
-            clearLockRequest()
-            failedLock = request
-            monitoringDidChange()
-            return
-        }
-
-        appLog.warning("Lock not confirmed. Rechecking in one second.")
-        let timer = Timer(timeInterval: 1, repeats: false) { [weak self] timer in
+        let timer = Timer(timeInterval: max(0, delay), repeats: false) { [weak self] timer in
+            let identifier = ObjectIdentifier(timer)
             MainActor.assumeIsolated {
-                guard let self, self.lockCheckTimer === timer else { return }
+                guard let self, self.lockCheckTimer.map(ObjectIdentifier.init) == identifier else { return }
                 self.lockCheckTimer = nil
                 if self.isScreenLocked() {
                     self.updateScreenState(true)
                     return
                 }
                 self.discardRecoveredDepartures()
-                guard self.pendingLock != nil else { return }
-                self.pendingLock?.retried = true
-                self.attemptLock()
+                if self.pendingLock != nil { action(self) }
             }
         }
         lockCheckTimer = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func pollForLock(until deadline: TimeInterval) {
+        scheduleLockCheck(after: 0.25) { app in
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                app.lockAttemptFailed()
+            } else {
+                app.pollForLock(until: deadline)
+            }
+        }
+    }
+
+    private func lockAttemptFailed() {
+        discardRecoveredDepartures()
+        guard let request = pendingLock else { return }
+        guard !request.retried, !request.departures.isEmpty else {
+            waitForLateConfirmation()
+            return
+        }
+
+        appLog.warning("Lock not confirmed. Rechecking in one second.")
+        scheduleLockCheck(after: 1) { app in
+            guard let pending = app.pendingLock else { return }
+            // A running saver may still be in the system's password grace period.
+            // It is not evidence of a lock. Avoid launching it again.
+            if pending.usingSaver && pending.submitted && NSWorkspace.shared.runningApplications.contains(where: {
+                $0.bundleURL?.lastPathComponent == "ScreenSaverEngine.app" && !$0.isTerminated
+            }) {
+                app.waitForLateConfirmation()
+            } else {
+                app.pendingLock?.retried = true
+                app.attemptLock()
+            }
+        }
         monitoringDidChange()
+    }
+
+    private func waitForLateConfirmation() {
+        guard let request = pendingLock else { return }
+        let remaining = request.expiresAt - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0, request.submitted, !request.departures.isEmpty else {
+            finishUnconfirmed(request)
+            return
+        }
+        // Observe the distributed lock notification without continuing to poll.
+        pendingLock?.waiting = true
+        scheduleLockCheck(after: remaining) { app in
+            if let pending = app.pendingLock { app.finishUnconfirmed(pending) }
+        }
+        monitoringDidChange()
+    }
+
+    private func finishUnconfirmed(_ request: LockRequest) {
+        appLog.error("Lock not confirmed. No further retries.")
+        clearLockRequest()
+        failedLock = request
+        saveOutcome(request, confirmed: false)
+        monitoringDidChange()
+    }
+
+    private func saveOutcome(_ request: LockRequest, confirmed: Bool) {
+        guard let departure = request.departures.first else { return }
+        let labels = request.departures.map {
+            $0.name == $0.uuid.uuidString ? String($0.uuid.uuidString.prefix(8)) : $0.name
+        }
+        ActivityLog.record(.init(date: Date(), device: labels.joined(separator: ", "),
+                                 reason: departure.reason.rawValue, confirmed: confirmed, retried: request.retried))
     }
 
     private func isScreenLocked() -> Bool {
@@ -465,7 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private func notifyLock(deviceName: String, reason: DepartureReason) {
         let content = UNMutableNotificationContent()
         content.title = t(reason == .lost ? "notification_lost_signal" : "notification_device_away")
-        content.body = String(format: t("notification_locked"), Host.current().localizedName ?? "Mac", deviceName)
+        content.body = String(format: t("notification_locked"), Host.current().localizedName ?? t("mac_name"), deviceName)
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "lock", content: content, trigger: nil)) { error in
             if let error {
                 appLog.error("Lock notification failed. Code=\((error as NSError).code)")
@@ -473,7 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .sound])
     }
 
@@ -493,8 +573,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if locked {
             if let request = pendingLock {
                 clearLockRequest()
-                appLog.notice("Screen lock confirmed. Retry=\(request.retried)")
-                if request.submitted, let departure = request.departures.first {
+                let confirmed = request.submitted && ProcessInfo.processInfo.systemUptime <= request.expiresAt
+                saveOutcome(request, confirmed: confirmed)
+                if confirmed, let departure = request.departures.first {
+                    appLog.notice("Screen lock confirmed. Retry=\(request.retried)")
                     notifyLock(deviceName: departure.name, reason: departure.reason)
                 }
             }
@@ -522,24 +604,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc private func onSystemWake(_ notification: Notification) {
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
+        wakeTimer?.invalidate()
+        wakeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
+                guard let self, self.wakeTimer != nil, !self.isSystemPoweringOff else { return }
+                self.wakeTimer = nil
+                self.sleeping = false
                 NSApp.setActivationPolicy(.accessory)
-                if let self {
-                    self.ble.setScreenLocked(self.isScreenLocked())
-                    self.ble.setSuspended(false)
-                }
+                self.restoreSession()
             }
         }
     }
 
-    @objc private func onSystemSleep(_ notification: Notification) {
+    private func restoreSession() {
+        guard !sleeping, activeSession, !isSystemPoweringOff else { return }
+        ActivityLog.maintain(force: true)
+        updateScreenState(isScreenLocked())
+        ble.setSuspended(false)
+    }
+
+    private func suspendSession() {
         clearLockRequest()
         failedLock = nil
         isDeviceMenuOpen = false
-        // Restore accessory mode after wake so Bluetooth can resume scanning.
-        NSApp.setActivationPolicy(.regular)
+        pairingRefreshTimer?.invalidate()
+        pairingRefreshTimer = nil
         ble.setSuspended(true)
+    }
+
+    @objc private func onSystemSleep(_ notification: Notification) {
+        sleeping = true
+        wakeTimer?.invalidate()
+        wakeTimer = nil
+        NSApp.setActivationPolicy(.regular)
+        suspendSession()
+    }
+
+    @objc private func sessionChanged(_ notification: Notification) {
+        activeSession = notification.name == NSWorkspace.sessionDidBecomeActiveNotification
+        if activeSession { restoreSession() } else { suspendSession() }
     }
 
     @objc private func setLockRSSI(_ item: NSMenuItem) {
@@ -559,26 +662,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         item.state = value ? .on : .off
     }
 
-    @objc private func toggleLaunchAtLogin(_ item: NSMenuItem) {
-        let enabled = !prefs.bool(forKey: "launchAtLogin")
-        prefs.set(enabled, forKey: "launchAtLogin")
-        item.state = enabled ? .on : .off
-        syncLaunchAtLoginStatus()
+    private func refreshLoginItem() {
+        let status = SMAppService.mainApp.status
+        let pending = status == .requiresApproval
+        let key = pending ? "login_approval" : (loginError ? "login_failed" : "launch_at_login")
+        loginItem?.title = t(key)
+        loginItem?.state = pending ? .mixed : (status == .enabled ? .on : .off)
     }
 
-    private func syncLaunchAtLoginStatus() {
-        let enabled = prefs.bool(forKey: "launchAtLogin")
+    @objc private func toggleLaunchAtLogin(_ item: NSMenuItem) {
         let service = SMAppService.mainApp
-        let status = service.status
-        do {
-            if enabled, status != .enabled, status != .requiresApproval {
-                try service.register()
-            } else if !enabled, status == .enabled || status == .requiresApproval {
-                try service.unregister()
+        loginError = false
+        if service.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        } else {
+            do {
+                if service.status == .enabled {
+                    try service.unregister()
+                } else {
+                    try service.register()
+                }
+            } catch {
+                loginError = true
+                appLog.error("Login item update failed. Code=\((error as NSError).code)")
             }
-        } catch {
-            appLog.error("Login item update failed. Code=\((error as NSError).code)")
         }
+        refreshLoginItem()
+        if loginError { showError("login_failed") }
+    }
+
+    private func showError(_ key: String) {
+        let alert = NSAlert()
+        alert.messageText = t(key)
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    private func loadHistory() {
+        historyMenu.removeAllItems()
+        historyMenu.addItem(withTitle: t("loading_history"), action: nil, keyEquivalent: "")
+        ActivityLog.history { [weak self] records in
+            guard let self else { return }
+            let menu = self.historyMenu
+            menu.removeAllItems()
+            let show = menu.addItem(withTitle: t("show_logs"), action: #selector(self.showLogs), keyEquivalent: "")
+            show.target = self
+            guard let records, !records.isEmpty else {
+                menu.addItem(withTitle: t(records == nil ? "history_failed" : "no_history"), action: nil, keyEquivalent: "")
+                return
+            }
+            let formatter = DateFormatter()
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .medium
+            for record in records {
+                let reason = t(record.reason == "lost" ? "notification_lost_signal" : "notification_device_away")
+                let result = t(record.confirmed ? "screen_locked" : "lock_not_confirmed")
+                var parts = [formatter.string(from: record.date), record.device, reason, result]
+                if record.retried { parts.append(t("retried")) }
+                menu.addItem(withTitle: parts.joined(separator: " · "), action: nil, keyEquivalent: "")
+            }
+        }
+    }
+
+    @objc private func showLogs() {
+        if !NSWorkspace.shared.open(ActivityLog.directory) { showError("history_failed") }
     }
 
     #if DEBUG
@@ -596,13 +743,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             return .terminateNow
         }
 
+        guard !authenticatingQuit else { return .terminateLater }
         let context = LAContext()
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
             return .terminateNow
         }
+        authenticatingQuit = true
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: t("auth_to_quit")) { success, evaluateError in
             DispatchQueue.main.async {
+                guard self.authenticatingQuit else { return }
+                self.authenticatingQuit = false
                 if success {
                     self.isQuittingValidated = true
                 } else if let error = evaluateError as NSError?, error.code != LAError.userCancel.rawValue {
@@ -618,12 +769,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     @objc private func onSystemPowerOff(_ notification: Notification) {
         isSystemPoweringOff = true
+        wakeTimer?.invalidate()
         clearLockRequest()
+        if authenticatingQuit {
+            authenticatingQuit = false
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
     }
 
     private func addConfirmationOptions() {
         for seconds in Self.confirmationOptions {
-            let label = "\(seconds) \(t("seconds"))"
+            let label = seconds == 10 ? t("continuous_10s") : String(format: t("seconds"), seconds)
             let item = confirmationMenu.addItem(withTitle: label, action: #selector(setConfirmationTime(_:)), keyEquivalent: "")
             item.target = self
             item.tag = seconds
@@ -641,8 +797,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         mainMenu.addItem(withTitle: t("lock_rssi"), action: nil, keyEquivalent: "").submenu = lockRSSIMenu
         lockRSSIMenu.delegate = self
-        for rssi in stride(from: -45, through: -90, by: -5) {
-            let item = lockRSSIMenu.addItem(withTitle: "\(rssi) dBm", action: #selector(setLockRSSI(_:)), keyEquivalent: "")
+        for rssi in BLE.thresholds {
+            let item = lockRSSIMenu.addItem(withTitle: String(format: t("signal_value"), rssi), action: #selector(setLockRSSI(_:)), keyEquivalent: "")
             item.target = self
             item.tag = rssi
         }
@@ -658,9 +814,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         screensaver.target = self
         screensaver.state = prefs.bool(forKey: "screensaver") ? .on : .off
 
-        let login = mainMenu.addItem(withTitle: t("launch_at_login"), action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
-        login.target = self
-        login.state = prefs.bool(forKey: "launchAtLogin") ? .on : .off
+        loginItem = mainMenu.addItem(withTitle: t("launch_at_login"), action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
+        loginItem?.target = self
+        refreshLoginItem()
+
+        mainMenu.addItem(withTitle: t("lock_history"), action: nil, keyEquivalent: "").submenu = historyMenu
+        historyMenu.delegate = self
+        historyMenu.addItem(withTitle: t("loading_history"), action: nil, keyEquivalent: "")
 
         #if DEBUG
         mainMenu.addItem(.separator())
@@ -683,11 +843,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         previous[confirmationKey] = previous[confirmationKey] ?? previous["lockDelay"]
         let keys = ["devices", "selectedDeviceNames", "lockRSSI", confirmationKey,
-                    "screensaver", "launchAtLogin", "showAllNearbyDevices"]
+                    "screensaver", "showAllNearbyDevices"]
         for key in keys where current[key] == nil {
             if let value = previous[key] {
                 prefs.set(value, forKey: key)
             }
+        }
+        // Preserve a legacy opt-in once. Later changes belong to System Settings.
+        if current["launchAtLogin"] == nil, previous["launchAtLogin"] as? Bool == true,
+           SMAppService.mainApp.status == .notRegistered {
+            do { try SMAppService.mainApp.register() }
+            catch { appLog.error("Could not migrate login item. Code=\((error as NSError).code)") }
         }
         prefs.set(true, forKey: migrated)
     }
@@ -697,30 +863,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if lockRSSI == ble.LOCK_DISABLED {
             ble.lockRSSI = lockRSSI
         } else if lockRSSI != 0 {
-            let clamped = min(-45, max(-90, lockRSSI))
-            ble.lockRSSI = Int((Double(clamped) / 5).rounded()) * 5
+            let clamped = min(-60, max(-80, lockRSSI))
+            ble.lockRSSI = BLE.thresholds.min { abs($0 - clamped) < abs($1 - clamped) } ?? -70
+            if ble.lockRSSI != lockRSSI { prefs.set(ble.lockRSSI, forKey: "lockRSSI") }
         }
         let saved = prefs.integer(forKey: Self.confirmationKey)
-        let bounded = min(600, max(10, saved))
+        let bounded = min(300, max(10, saved))
         ble.confirmationTime = Double(Self.confirmationOptions.min { abs($0 - bounded) < abs($1 - bounded) } ?? 10)
+        if saved != 0, saved != Int(ble.confirmationTime) {
+            prefs.set(Int(ble.confirmationTime), forKey: Self.confirmationKey)
+        }
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            workspace.addObserver(self, selector: #selector(sessionChanged(_:)), name: event, object: nil)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ActivityLog.flush()
     }
 
     func applicationDidFinishLaunching(_ aNotification: Notification) {
-        let currentApp = NSRunningApplication.current
-        for app in NSWorkspace.shared.runningApplications
-            where app != currentApp && app.bundleIdentifier == currentApp.bundleIdentifier {
-            app.terminate()
-        }
-
+        ActivityLog.maintain(force: true)
         NSApp.setActivationPolicy(.accessory)
         constructMenu()
-        syncLaunchAtLoginStatus()
         restoreMonitoringPreferences()
 
         let savedDevices = prefs.stringArray(forKey: "devices") ?? []
         let selected = Set(savedDevices.compactMap(UUID.init(uuidString:)))
         let savedNames = prefs.dictionary(forKey: "selectedDeviceNames") as? [String: String] ?? [:]
         deviceNames = savedNames.filter { key, _ in UUID(uuidString: key).map(selected.contains) == true }
+        ble.setSuspended(!activeSession)
         ble.setScreenLocked(isScreenLocked())
         ble.delegate = self
         ble.startMonitor(uuids: selected)
