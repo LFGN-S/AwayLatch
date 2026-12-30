@@ -17,6 +17,7 @@ struct ActivityLog: Sendable {
     }
 
     static let retention: TimeInterval = 14 * 24 * 60 * 60
+    static let historyLimit = 20
     static let directory = URL.applicationSupportDirectory.appending(path: "AwayLatch/Logs", directoryHint: .isDirectory)
     private static let queue = DispatchQueue(label: "AwayLatch.activity", qos: .utility)
     private static let storageLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "AwayLatch", category: "Storage")
@@ -28,15 +29,29 @@ struct ActivityLog: Sendable {
         logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "io.github.lfgn-s.awaylatch", category: category)
     }
 
-    func notice(_ message: String) { write(.default, message) }
-    func debug(_ message: String) { write(.debug, message) }
-    func warning(_ message: String) { write(.default, message) }
-    func error(_ message: String) { write(.error, message) }
+    func notice(_ message: String) {
+        logger.notice("\(message, privacy: .public)")
+        write("NOTICE", message)
+    }
 
-    private func write(_ level: OSLogType, _ message: String) {
-        logger.log(level: level, "\(message, privacy: .public)")
+    func debug(_ message: String) {
+        logger.debug("\(message, privacy: .public)")
+        write("DEBUG", message)
+    }
+
+    func warning(_ message: String) {
+        logger.warning("\(message, privacy: .public)")
+        write("WARN", message)
+    }
+
+    func error(_ message: String) {
+        logger.error("\(message, privacy: .public)")
+        write("ERROR", message)
+    }
+
+    private func write(_ level: String, _ message: String) {
         let stamp = Date().ISO8601Format()
-        let line = "\(stamp) [\(category)] \(message)\n"
+        let line = "\(stamp) [\(level)] [\(category)] \(message)\n"
         Self.queue.async {
             Self.append(Data(line.utf8), to: "\(stamp.prefix(10)).log")
         }
@@ -87,7 +102,7 @@ struct ActivityLog: Sendable {
         guard force || date >= nextCleanup || nextCleanup.timeIntervalSince(date) > 3600 else { return }
         nextCleanup = date.addingTimeInterval(3600)
         queue.async {
-            do { _ = try clean(directory, now: date) }
+            do { try clean(directory, now: date) }
             catch { report(error) }
         }
     }
@@ -95,7 +110,7 @@ struct ActivityLog: Sendable {
     static func history(_ completion: @escaping @MainActor @Sendable ([Lock]?) -> Void) {
         queue.async {
             do {
-                let records = try clean(directory, now: Date())
+                let records = try recentLocks(in: directory, now: Date())
                 DispatchQueue.main.async { completion(records) }
             } catch {
                 report(error)
@@ -104,15 +119,33 @@ struct ActivityLog: Sendable {
         }
     }
 
+    // The serial writer appends one line per outcome. Menu reads never run maintenance.
+    static func recentLocks(in folder: URL, now: Date) throws -> [Lock] {
+        let file = folder.appending(path: "locks.jsonl")
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        let flags = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard flags.isRegularFile == true, flags.isSymbolicLink != true else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let cutoff = now.addingTimeInterval(-retention)
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        var records = [Lock]()
+        for line in data.split(separator: 10).reversed() {
+            guard let lock = try? decoder.decode(Lock.self, from: line), lock.date >= cutoff else { continue }
+            records.append(lock)
+            if records.count == historyLimit { break }
+        }
+        return records
+    }
+
     // Only touch our own dated files. Trim the oldest partial day, not just whole days.
-    static func clean(_ folder: URL, now: Date) throws -> [Lock] {
+    static func clean(_ folder: URL, now: Date) throws {
         let fm = FileManager.default
         if folder == directory { try prepareDirectory() }
         let cutoff = now.addingTimeInterval(-retention)
         let stamp = cutoff.ISO8601Format()
         let oldest = String(stamp.prefix(10)) + ".log"
         let files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        var locks = [Lock]()
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         for file in files {
@@ -130,7 +163,6 @@ struct ActivityLog: Sendable {
             for line in data.split(separator: 10) {
                 if history {
                     guard let lock = try? decoder.decode(Lock.self, from: line), lock.date >= cutoff else { continue }
-                    locks.append(lock)
                 } else if line.prefix(20).lexicographicallyPrecedes(stamp.utf8) {
                     continue
                 }
@@ -144,7 +176,6 @@ struct ActivityLog: Sendable {
                 try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             }
         }
-        return locks.sorted { $0.date > $1.date }
     }
 
     static func flush() { queue.sync {} }

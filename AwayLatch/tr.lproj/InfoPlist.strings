@@ -1,1 +1,1 @@
-"NSBluetoothAlwaysUsageDescription" = "AwayLatch, cihazları tespit etmek için Bluetooth kullanır.";
+"NSBluetoothAlwaysUsageDescription" = "AwayLatch, seçili aygıtların sinyal gücünü ölçmek ve aygıtlar uzaklaştığında Mac’inizi kilitlemek için Bluetooth kullanır.";

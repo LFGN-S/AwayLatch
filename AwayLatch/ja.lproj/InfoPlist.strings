@@ -1,1 +1,1 @@
-"NSBluetoothAlwaysUsageDescription" = "AwayLatchはデバイスを検出するためにBluetoothを使用します。";
+"NSBluetoothAlwaysUsageDescription" = "AwayLatch は Bluetooth で選択したデバイスの信号強度を測定し、デバイスが離れると Mac をロックします。";

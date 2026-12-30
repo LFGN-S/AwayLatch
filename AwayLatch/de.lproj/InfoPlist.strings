@@ -1,1 +1,1 @@
-"NSBluetoothAlwaysUsageDescription" = "AwayLatch verwendet Bluetooth, um Geräte zu erkennen.";
+"NSBluetoothAlwaysUsageDescription" = "AwayLatch misst per Bluetooth die Signalstärke ausgewählter Geräte und sperrt deinen Mac, wenn sie sich entfernen.";

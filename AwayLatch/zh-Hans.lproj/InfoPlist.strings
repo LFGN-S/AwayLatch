@@ -1,1 +1,1 @@
-"NSBluetoothAlwaysUsageDescription" = "AwayLatch 需要蓝牙权限以检测设备。";
+"NSBluetoothAlwaysUsageDescription" = "AwayLatch 使用蓝牙测量所选设备的信号强度，以便在设备离开时锁定 Mac。";

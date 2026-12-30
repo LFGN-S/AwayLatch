@@ -1,1 +1,1 @@
-"NSBluetoothAlwaysUsageDescription" = "AwayLatch använder Bluetooth för att upptäcka enheter.";
+"NSBluetoothAlwaysUsageDescription" = "AwayLatch använder Bluetooth för att mäta signalstyrkan från valda enheter och låsa datorn när de är för långt borta.";
