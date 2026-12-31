@@ -1,6 +1,5 @@
 "device" = "Geräte";
 "device_not_set" = "Kein Gerät ausgewählt";
-"disabled" = "Automatische Sperre deaktivieren";
 "launch_at_login" = "Bei der Anmeldung öffnen";
 "departure_confirmation_time" = "Bestätigungszeit";
 "lock_rssi" = "Sperrschwelle";
@@ -18,7 +17,6 @@
 "screen_locked" = "Bildschirm gesperrt";
 "locking_screen" = "Bildschirm wird gesperrt…";
 "bluetooth_unavailable" = "Bluetooth nicht verfügbar";
-"automatic_lock_disabled" = "Automatische Sperre aus";
 "lock_not_confirmed" = "Sperre nicht bestätigt";
 "waiting_for_device" = "Warten auf Geräte";
 "waiting_devices" = "Warten (0/%d)";
@@ -50,7 +48,6 @@
 "mac_name" = "Mac";
 "countdown" = "%ds";
 "duration" = "%.1f s";
-"off" = "Aus";
 "result_time" = "Zeit";
 "result" = "Sperrergebnis";
 "confirmed" = "Bestätigt";

@@ -37,7 +37,7 @@ Menus follow the preferred languages in macOS, with English as the fallback.
 
 | Option | Behavior |
 | --- | --- |
-| Lock Threshold | Choose −60, −65, −70, −75, or −80 dBm. The default is −70 dBm. Values closer to zero require a stronger signal. The same menu includes **Disable Automatic Locking**. |
+| Lock Threshold | Choose −60, −65, −70, −75, or −80 dBm. The default is −70 dBm. Values closer to zero require a stronger signal. |
 | Confirmation | Choose 10, 60, 120, 180, or 300 seconds. The default 10-second setting uses continuous scanning. Longer settings use sampled scans when possible. |
 | Lock with Screen Saver | Starts the screen saver. The macOS Lock Screen settings control when a password is required. Leave this off to request an immediate lock. |
 | Open at Login | Reflects the system’s registration status. If approval is pending, choose this item to open System Settings. |
@@ -71,7 +71,7 @@ When nearby signals are stable, each round starts a quarter of the confirmation 
 
 Only ready devices accumulate misses. A full window without a qualifying reading counts as one miss. After three consecutive misses, continuous listening resumes. The deadline runs from the **start of the first missed round** for that device, with at least two windows of uninterrupted listening at the end. Sampled checks and their final confirmation accept a single strong reading of at least −60 dBm or a qualifying average of at least two readings. Initial readiness always uses the selected threshold.
 
-Continuous scanning is used during initial discovery, when the windows cannot fit, and while the device submenu is open. Scanning stops if all targets supply active readings. The header and device rows use the same snapshot and request no extra scans. If a full window yields no readings, the old value disappears from both views while the last measurement stays available for the lock record. Locking, sleeping, switching away from the session, and disabling automatic locking pause background monitoring. The user can still open the device submenu for discovery while automatic locking is disabled.
+Continuous scanning is used during initial discovery, when the windows cannot fit, and while the device submenu is open. Scanning stops if all targets supply active readings. The header and device rows use the same snapshot and request no extra scans. If a full window yields no readings, the old value disappears from both views while the last measurement stays available for the lock record. Background monitoring pauses when the screen locks, the Mac sleeps, the session becomes inactive, or no devices are selected. You can open the device submenu to discover devices with no selection.
 
 ### System confirmation and local records
 

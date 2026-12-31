@@ -1,6 +1,5 @@
 "device" = "Enheter";
 "device_not_set" = "Enheten er ikke valgt";
-"disabled" = "Deaktiver automatisk låsing";
 "launch_at_login" = "Åpne ved innlogging";
 "departure_confirmation_time" = "Bekreftelsestid";
 "lock_rssi" = "Låseterskel";
@@ -18,7 +17,6 @@
 "screen_locked" = "Skjermen er låst";
 "locking_screen" = "Låser skjermen…";
 "bluetooth_unavailable" = "Bluetooth er ikke tilgjengelig";
-"automatic_lock_disabled" = "Automatisk låsing av";
 "lock_not_confirmed" = "Låsing ikke bekreftet";
 "waiting_for_device" = "Venter på enheter";
 "waiting_devices" = "Venter (0/%d)";
@@ -50,7 +48,6 @@
 "mac_name" = "Mac";
 "countdown" = "%ds";
 "duration" = "%.1f s";
-"off" = "Av";
 "result_time" = "Tid";
 "result" = "Låseresultat";
 "confirmed" = "Bekreftet";

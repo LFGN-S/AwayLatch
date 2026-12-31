@@ -180,7 +180,6 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    static let disabledThreshold = -100
     static let thresholds = [-60, -65, -70, -75, -80]
     static let defaultThreshold = -70
     static let confirmationOptions = [10, 60, 120, 180, 300]
@@ -393,7 +392,7 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     private func refreshMonitoring(restartScan: Bool = false) {
-        let shouldMonitor = canScan && lockRSSI != Self.disabledThreshold && !monitoredUUIDs.isEmpty
+        let shouldMonitor = canScan && !monitoredUUIDs.isEmpty
         if isMonitoring != shouldMonitor {
             isMonitoring = shouldMonitor
             bleLog.notice("Monitoring enabled=\(shouldMonitor) devices=\(self.monitoredUUIDs.count) locked=\(self.screenLocked) suspended=\(self.suspended)")

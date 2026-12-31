@@ -1,6 +1,5 @@
 "device" = "デバイス";
 "device_not_set" = "デバイス未選択";
-"disabled" = "自動ロックを無効にする";
 "launch_at_login" = "ログイン時に開く";
 "departure_confirmation_time" = "確認時間";
 "lock_rssi" = "ロックしきい値";
@@ -18,7 +17,6 @@
 "screen_locked" = "画面はロックされています";
 "locking_screen" = "画面をロック中…";
 "bluetooth_unavailable" = "Bluetooth を利用できません";
-"automatic_lock_disabled" = "自動ロックはオフ";
 "lock_not_confirmed" = "ロックを確認できませんでした";
 "waiting_for_device" = "監視対象のデバイスを待機中";
 "waiting_devices" = "待機中（0/%d）";
@@ -50,7 +48,6 @@
 "mac_name" = "Mac";
 "countdown" = "%d秒";
 "duration" = "%.1f 秒";
-"off" = "オフ";
 "result_time" = "時刻";
 "result" = "ロック結果";
 "confirmed" = "確認済み";

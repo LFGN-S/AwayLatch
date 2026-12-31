@@ -1,6 +1,5 @@
 "device" = "Devices";
 "device_not_set" = "Device not selected";
-"disabled" = "Disable Automatic Locking";
 "launch_at_login" = "Open at Login";
 "departure_confirmation_time" = "Confirmation";
 "lock_rssi" = "Lock Threshold";
@@ -19,7 +18,6 @@
 "screen_locked" = "Screen Locked";
 "locking_screen" = "Locking Screen…";
 "bluetooth_unavailable" = "Bluetooth Unavailable";
-"automatic_lock_disabled" = "Automatic Locking Off";
 "lock_not_confirmed" = "Lock Not Confirmed";
 "waiting_for_device" = "Waiting for Devices";
 "waiting_devices" = "Waiting (0/%d)";
@@ -50,7 +48,6 @@
 "mac_name" = "Mac";
 "countdown" = "%ds";
 "duration" = "%.1f s";
-"off" = "Off";
 "result_time" = "Time";
 "result" = "Lock Result";
 "confirmed" = "Confirmed";

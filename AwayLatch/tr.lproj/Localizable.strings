@@ -1,6 +1,5 @@
 "device" = "Aygıtlar";
 "device_not_set" = "Aygıt seçilmedi";
-"disabled" = "Otomatik Kilitlemeyi Devre Dışı Bırak";
 "launch_at_login" = "Oturum Açıldığında Aç";
 "departure_confirmation_time" = "Onay Süresi";
 "lock_rssi" = "Kilit Eşiği";
@@ -18,7 +17,6 @@
 "screen_locked" = "Ekran Kilitli";
 "locking_screen" = "Ekran Kilitleniyor…";
 "bluetooth_unavailable" = "Bluetooth Kullanılamıyor";
-"automatic_lock_disabled" = "Otomatik Kilitleme Kapalı";
 "lock_not_confirmed" = "Kilitleme Doğrulanamadı";
 "waiting_for_device" = "Aygıtlar bekleniyor";
 "waiting_devices" = "Bekleniyor (0/%d)";
@@ -50,7 +48,6 @@
 "mac_name" = "Mac";
 "countdown" = "%dsn";
 "duration" = "%.1f sn";
-"off" = "Kapalı";
 "result_time" = "Saat";
 "result" = "Kilit Sonucu";
 "confirmed" = "Doğrulandı";

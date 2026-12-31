@@ -431,8 +431,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         } else if ble.bluetoothState != .poweredOn {
             title = t("bluetooth_unavailable")
             color = .systemRed
-        } else if ble.lockRSSI == BLE.disabledThreshold {
-            title = t("automatic_lock_disabled")
         } else if let countdown = ble.displayedCountdown {
             let seconds = countdown.seconds
             title = String(format: t(seconds == 1 ? "locking_in_second" : "locking_in_seconds"), seconds)
@@ -1117,7 +1115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func updateSettingTitles() {
-        let threshold = ble.lockRSSI == BLE.disabledThreshold ? t("off") : signalValue(ble.lockRSSI)
+        let threshold = signalValue(ble.lockRSSI)
         let seconds = String(format: t("seconds"), Int(ble.confirmationTime))
         let items = [(lockRSSIItem, t("lock_rssi"), threshold), (confirmationItem, t("departure_confirmation_time"), seconds)]
         let font = NSFont.menuFont(ofSize: 0)
@@ -1155,10 +1153,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         lockRSSIItem.submenu = lockRSSIMenu
         mainMenu.addItem(lockRSSIItem)
         addOptions(to: lockRSSIMenu, values: BLE.thresholds, title: signalValue, action: #selector(setLockRSSI(_:)))
-        lockRSSIMenu.addItem(.separator())
-        let disabled = lockRSSIMenu.addItem(withTitle: t("disabled"), action: #selector(setLockRSSI(_:)), keyEquivalent: "")
-        disabled.target = self
-        disabled.tag = BLE.disabledThreshold
 
         confirmationItem.title = t("departure_confirmation_time")
         confirmationItem.submenu = confirmationMenu
@@ -1193,8 +1187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private func restoreMonitoringPreferences() {
         let threshold = prefs.integer(forKey: "lockRSSI")
-        ble.lockRSSI = threshold == BLE.disabledThreshold || BLE.thresholds.contains(threshold)
-            ? threshold : BLE.defaultThreshold
+        ble.lockRSSI = BLE.thresholds.contains(threshold) ? threshold : BLE.defaultThreshold
         let seconds = prefs.integer(forKey: Self.confirmationKey)
         ble.confirmationTime = Double(BLE.confirmationOptions.contains(seconds) ? seconds : BLE.defaultConfirmation)
     }

@@ -1,6 +1,5 @@
 "device" = "设备";
 "device_not_set" = "未选择设备";
-"disabled" = "关闭自动锁屏";
 "launch_at_login" = "登录时启动";
 "departure_confirmation_time" = "确认时间";
 "lock_rssi" = "锁屏阈值";
@@ -19,7 +18,6 @@
 "screen_locked" = "屏幕已锁定";
 "locking_screen" = "正在锁定屏幕…";
 "bluetooth_unavailable" = "蓝牙不可用";
-"automatic_lock_disabled" = "自动锁屏已关闭";
 "lock_not_confirmed" = "未确认锁屏";
 "waiting_for_device" = "等待监控设备";
 "waiting_devices" = "等待靠近（0/%d）";
@@ -50,7 +48,6 @@
 "mac_name" = "Mac";
 "countdown" = "%d秒";
 "duration" = "%.1f 秒";
-"off" = "关闭";
 "result_time" = "时间";
 "result" = "锁屏结果";
 "confirmed" = "已确认";
