@@ -53,8 +53,21 @@ final class Device {
     }
 }
 
-enum DepartureReason: String {
+enum DepartureReason: String, Codable, Sendable {
     case lost, away
+}
+
+/// Frozen at the BLE decision, before signal expiry or a delayed system lock.
+struct DepartureEvidence: Codable, Sendable, Equatable {
+    let reason: DepartureReason
+    let lastRSSI: Int
+    let smoothedRSSI: Int
+    let secondsSinceReading: TimeInterval
+    let connectedRead: Bool
+    let threshold: Int
+    let confirmationSeconds: Int
+    let elapsed: TimeInterval
+    let failedSamples: Int
 }
 
 @MainActor
@@ -62,7 +75,7 @@ protocol BLEDelegate: AnyObject {
     func deviceDiscovered(_ device: Device)
     func connectionDidChange(_ uuid: UUID)
     func monitoringDidChange()
-    func deviceDidLeave(_ uuid: UUID, reason: DepartureReason)
+    func deviceDidLeave(_ uuid: UUID, evidence: DepartureEvidence)
 }
 
 @MainActor
@@ -108,6 +121,18 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let startedAt: TimeInterval
         let window: TimeInterval
         var failedSamples = 0
+    }
+
+    private struct Signal {
+        let time: TimeInterval
+        let raw: Int
+        let smoothed: Int
+        let connectedRead: Bool
+    }
+
+    struct Countdown: Equatable {
+        let uuid: UUID
+        let seconds: Int
     }
 
     // Share the confirmation timer. A missing accessory can reconnect to macOS
@@ -158,10 +183,10 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             }
         }
     }
-    private(set) var displayedSecondsUntilLock: Int?
+    private(set) var displayedCountdown: Countdown?
 
     private var monitoredPeripherals: [UUID: CBPeripheral] = [:]
-    private var lastSignals: [UUID: TimeInterval] = [:]
+    private var lastSignals: [UUID: Signal] = [:]
     private var confirmations: [UUID: Confirmation] = [:]
     private var confirmationTimer: Timer?
     private var nextConfirmationCheck: TimeInterval?
@@ -267,6 +292,15 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         devices[uuid]?.displayName ?? monitoredPeripherals[uuid]?.name
     }
 
+    func statusRSSI(for uuid: UUID) -> Int? {
+        // Scheduled gaps keep the snapshot. A missed window invalidates a
+        // reading from before that window, even before continuous listening resumes.
+        guard let signal = lastSignals[uuid] else { return nil }
+        if let confirmation = confirmations[uuid], confirmation.failedSamples > 0,
+           signal.time < confirmation.startedAt { return nil }
+        return monitoredRSSI[uuid]
+    }
+
     // Connected BLE accessories (notably HID mice) may stop advertising. This query
     // doesn't claim the system connection or supply a signal measurement.
     func connectedPeripherals() -> [CBPeripheral] {
@@ -289,7 +323,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 guard let until = connectCooldownUntil[uuid],
                       now >= until || (recoveries[uuid]?.earlyAttempts ?? 0) < 2 else { return false }
             }
-            guard let last = lastSignals[uuid] else { return true }
+            guard let last = lastSignals[uuid]?.time else { return true }
             if confirmations[uuid] != nil || recoveries[uuid] != nil { return true }
             // A scheduled gap between advertisement windows is not a signal loss.
             return scanPhase == .continuous && now >= last + windowLength(for: uuid, at: last)
@@ -352,7 +386,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             } else {
                 clearSampling()
                 scheduleConfirmationCheck(at: nil)
-                displayedSecondsUntilLock = nil
+                displayedCountdown = nil
                 watchdogTimer?.invalidate()
                 watchdogTimer = nil
                 for uuid in monitoredUUIDs {
@@ -549,10 +583,10 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         return Int(floor(Double(samples.reduce(0, +)) / Double(samples.count)))
     }
 
-    private func recordDeparture(_ uuid: UUID, reason: DepartureReason) {
+    private func recordDeparture(_ uuid: UUID, evidence: DepartureEvidence) {
         confirmations.removeValue(forKey: uuid)
         advertisementTimings.removeValue(forKey: uuid)
-        if reason == .lost {
+        if evidence.reason == .lost {
             lastSignals.removeValue(forKey: uuid)
             monitoredRSSI.removeValue(forKey: uuid)
             latestRSSIs.removeValue(forKey: uuid)
@@ -563,7 +597,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             if scanPhase != .continuous {
                 resumeContinuousScanning()
             }
-            delegate?.deviceDidLeave(uuid, reason: reason)
+            delegate?.deviceDidLeave(uuid, evidence: evidence)
         }
     }
 
@@ -584,14 +618,16 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             return
         }
         var nextCheck: TimeInterval?
-        var countdown: Int?
+        var countdown: Countdown?
+        var earliestDeadline = TimeInterval.infinity
         var readingExpired = false
-        var departures: [(UUID, DepartureReason)] = []
+        var departures: [(UUID, DepartureEvidence)] = []
         func checkAgain(at time: TimeInterval) {
             nextCheck = min(nextCheck ?? time, time)
         }
 
-        for (uuid, lastSignal) in lastSignals {
+        for (uuid, signal) in lastSignals {
+            let lastSignal = signal.time
             guard nearbyUUIDs.contains(uuid) else {
                 if now >= lastSignal + discoveryLifetime {
                     lastSignals.removeValue(forKey: uuid)
@@ -631,17 +667,25 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 if !silent, now < deadline { checkAgain(at: silenceAt) }
             }
             if silent, monitoredRSSI.removeValue(forKey: uuid) != nil { readingExpired = true }
+            guard let confirmation = confirmations[uuid] else { continue }
             if now >= deadline {
-                let elapsed = now - (confirmations[uuid]?.startedAt ?? now)
+                let elapsed = now - confirmation.startedAt
                 bleLog.notice("Departure confirmed. Device=\(uuid.logID) silent=\(silent) elapsed=\(elapsed)s")
-                departures.append((uuid, silent ? .lost : .away))
-            } else if let confirmation = confirmations[uuid] {
+                departures.append((uuid, DepartureEvidence(
+                    reason: silent ? .lost : .away, lastRSSI: signal.raw, smoothedRSSI: signal.smoothed,
+                    secondsSinceReading: now - lastSignal, connectedRead: signal.connectedRead,
+                    threshold: lockRSSI, confirmationSeconds: Int(confirmationTime),
+                    elapsed: elapsed, failedSamples: confirmation.failedSamples
+                )))
+            } else {
                 if lastReadAtMap[uuid] == nil { beginRecovery(for: uuid, at: now) }
                 // Delay only the UI. Every device keeps its original evidence and deadline.
                 let showAt = confirmation.startedAt + (confirmationTime == 10 ? 2 : 5)
                 if now >= showAt {
-                    let remaining = Int(ceil(deadline - now))
-                    countdown = min(countdown ?? remaining, remaining)
+                    if deadline < earliestDeadline {
+                        earliestDeadline = deadline
+                        countdown = Countdown(uuid: uuid, seconds: Int(ceil(deadline - now)))
+                    }
                     checkAgain(at: min(deadline, now + 1))
                 } else {
                     checkAgain(at: min(deadline, showAt))
@@ -661,11 +705,11 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             if recovery.checksLeft > 0 { checkAgain(at: recovery.nextCheck) }
         }
         if !due.isEmpty { recoverConnectedTargets(due, at: now) }
-        let countdownChanged = displayedSecondsUntilLock != countdown
-        displayedSecondsUntilLock = countdown
+        let countdownChanged = displayedCountdown != countdown
+        displayedCountdown = countdown
         scheduleConfirmationCheck(at: nextCheck)
-        for (uuid, reason) in departures {
-            recordDeparture(uuid, reason: reason)
+        for (uuid, evidence) in departures {
+            recordDeparture(uuid, evidence: evidence)
         }
         if statusChanged || readingExpired || countdownChanged || !departures.isEmpty {
             delegate?.monitoringDidChange()
@@ -675,7 +719,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func updateMonitoredPeripheral(uuid: UUID, rssi: Int) {
         guard isMonitoring, monitoredUUIDs.contains(uuid) else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let previousSignal = lastSignals.updateValue(now, forKey: uuid)
+        let previousSignal = lastSignals[uuid]?.time
         let becameNearby = rssi >= lockRSSI && nearbyUUIDs.insert(uuid).inserted
         if becameNearby {
             latestRSSIs.removeValue(forKey: uuid)
@@ -687,6 +731,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
 
         let estimatedRSSI = getEstimatedRSSI(uuid: uuid, rssi: rssi)
+        lastSignals[uuid] = Signal(time: now, raw: rssi, smoothed: estimatedRSSI, connectedRead: lastReadAtMap[uuid] != nil)
         let firstReading = monitoredRSSI.updateValue(estimatedRSSI, forKey: uuid) == nil
         let returned = (becameNearby || estimatedRSSI >= lockRSSI) && departedUUIDs.remove(uuid) != nil
         // Time spent waiting for the first packet is not an advertising interval.

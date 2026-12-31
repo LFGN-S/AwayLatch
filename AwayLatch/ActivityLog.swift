@@ -8,16 +8,24 @@ extension UUID {
 
 /// Diagnostics omit device names. Only the local lock history stores display labels.
 struct ActivityLog: Sendable {
-    struct Lock: Codable, Sendable {
+    struct Lock: Codable, Sendable, Equatable {
+        struct Trigger: Codable, Sendable, Equatable {
+            let device: String
+            let evidence: DepartureEvidence
+        }
+
         let date: Date
         let device: String
         let reason: String
         let confirmed: Bool
         let retried: Bool
+        // Previous versions only saved the summary above.
+        let usingSaver: Bool?
+        let triggers: [Trigger]?
     }
 
     static let retention: TimeInterval = 14 * 24 * 60 * 60
-    static let historyLimit = 20
+    static let historyLimit = 10
     static let directory = URL.applicationSupportDirectory.appending(path: "AwayLatch/Logs", directoryHint: .isDirectory)
     private static let queue = DispatchQueue(label: "AwayLatch.activity", qos: .utility)
     private static let storageLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "AwayLatch", category: "Storage")
