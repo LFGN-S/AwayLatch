@@ -69,3 +69,11 @@
 "today" = "今日";
 "yesterday" = "昨日";
 "quit_auth_unavailable" = "現在、認証できません。AwayLatch は引き続き動作します。";
+"custom" = "カスタム…";
+"cancel" = "キャンセル";
+"save" = "保存";
+"seconds_unit" = "秒";
+"custom_range" = "%@ から %@ までの整数を入力";
+"apply_next_round" = "現在の確認が終わると適用されます。";
+"dbm_unit" = "dBm";
+"minus_sign" = "−";

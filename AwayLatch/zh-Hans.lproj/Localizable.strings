@@ -69,3 +69,11 @@
 "today" = "今天";
 "yesterday" = "昨天";
 "quit_auth_unavailable" = "暂时无法验证身份，AwayLatch 将继续运行。";
+"custom" = "自定义…";
+"cancel" = "取消";
+"save" = "保存";
+"seconds_unit" = "秒";
+"custom_range" = "请输入 %@ 到 %@ 之间的整数";
+"apply_next_round" = "本轮确认结束后生效。";
+"dbm_unit" = "dBm";
+"minus_sign" = "−";

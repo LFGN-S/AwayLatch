@@ -69,3 +69,11 @@
 "today" = "Bugün";
 "yesterday" = "Dün";
 "quit_auth_unavailable" = "Kimlik doğrulanamıyor. AwayLatch açık kalacak.";
+"custom" = "Özel…";
+"cancel" = "Vazgeç";
+"save" = "Kaydet";
+"seconds_unit" = "sn";
+"custom_range" = "%@ ile %@ arasında tam sayı girin";
+"apply_next_round" = "Geçerli onay sona erince uygulanır.";
+"dbm_unit" = "dBm";
+"minus_sign" = "−";

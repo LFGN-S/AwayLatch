@@ -69,3 +69,11 @@
 "today" = "I dag";
 "yesterday" = "I går";
 "quit_auth_unavailable" = "Godkendelse er ikke tilgængelig. AwayLatch forbliver åbent.";
+"custom" = "Tilpasset…";
+"cancel" = "Annuller";
+"save" = "Gem";
+"seconds_unit" = "s";
+"custom_range" = "Heltal fra %@ til %@";
+"apply_next_round" = "Gælder efter den aktuelle bekræftelse.";
+"dbm_unit" = "dBm";
+"minus_sign" = "−";

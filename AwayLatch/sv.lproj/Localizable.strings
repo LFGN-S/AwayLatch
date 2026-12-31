@@ -69,3 +69,11 @@
 "today" = "I dag";
 "yesterday" = "I går";
 "quit_auth_unavailable" = "Autentisering är inte tillgänglig. AwayLatch fortsätter att köras.";
+"custom" = "Anpassat…";
+"cancel" = "Avbryt";
+"save" = "Spara";
+"seconds_unit" = "s";
+"custom_range" = "Heltal från %@ till %@";
+"apply_next_round" = "Gäller efter den pågående bekräftelsen.";
+"dbm_unit" = "dBm";
+"minus_sign" = "−";

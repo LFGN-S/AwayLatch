@@ -181,8 +181,10 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     static let thresholds = [-60, -65, -70, -75, -80]
+    static let thresholdRange = -100 ... -45
     static let defaultThreshold = -70
     static let confirmationOptions = [10, 60, 120, 180, 300]
+    static let confirmationRange = 10...1200
     static let defaultConfirmation = 10
     private static let activeInterval = 2.0
     private static let connectInterval = 6.0
@@ -199,21 +201,27 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private(set) var suspended = false
     private(set) var screenLocked = false
     private(set) var isMonitoring = false
-    var lockRSSI = BLE.defaultThreshold {
-        didSet {
-            guard lockRSSI != oldValue else { return }
+    private(set) var lockRSSI = BLE.defaultThreshold
+    private(set) var confirmationTime = Double(BLE.defaultConfirmation)
+    var isConfirmingDeparture: Bool { targets.values.contains { $0.confirmation != nil } }
+
+    func configure(threshold: Int, seconds: Int) {
+        guard Self.thresholdRange.contains(threshold), Self.confirmationRange.contains(seconds),
+              !isConfirmingDeparture else { return }
+        let timeChanged = confirmationTime != Double(seconds)
+        confirmationTime = Double(seconds)
+        if threshold != lockRSSI {
+            lockRSSI = threshold
             nearbyUUIDs.removeAll()
             departedUUIDs.removeAll()
             for target in targets.values { target.resetMeasurements() }
             clearSampling()
             refreshMonitoring()
+        } else if timeChanged, isMonitoring {
+            resumeContinuousScanning()
         }
     }
-    var confirmationTime = Double(BLE.defaultConfirmation) {
-        didSet {
-            if confirmationTime != oldValue { resumeContinuousScanning() }
-        }
-    }
+
     private(set) var displayedCountdown: Countdown?
 
     private var targets: [UUID: Target] = [:]
@@ -477,7 +485,7 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private func considerSampling(at now: TimeInterval) {
         guard confirmationTime > Double(Self.defaultConfirmation), !scanMode, scanPhase == .continuous,
               let scanStartedAt, now - scanStartedAt >= 15, !nearbyUUIDs.isEmpty,
-              !targets.values.contains(where: { $0.confirmation != nil }) else { return }
+              !isConfirmingDeparture else { return }
         let broadcasting = advertisementTargets
         guard !broadcasting.isEmpty else { return }
         // Unarmed selections share the window, but never accrue misses.
@@ -730,11 +738,17 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         guard isMonitoring, let target = targets[uuid] else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let previousSignal = target.signal?.time
-        let becameNearby = rssi >= lockRSSI && nearbyUUIDs.insert(uuid).inserted
+        let qualifies = rssi >= lockRSSI
+        let becameNearby = qualifies && nearbyUUIDs.insert(uuid).inserted
+        let recovered = qualifies && target.confirmation != nil
+        let sampling = if case .sampling = scanPhase { target.lastRead == nil } else { false }
         if becameNearby {
             target.samples.removeAll()
             bleLog.notice("Device confirmed nearby. Device=\(uuid.logID)")
             if scanPhase != .continuous { resumeContinuousScanning() }
+        } else if recovered || (sampling && qualifies && !qualifiedInWindow.contains(uuid)) {
+            // Start a fresh average with the reading that ended this device's absence.
+            target.samples.removeAll()
         } else if let previousSignal, now - previousSignal >= 2 * windowLength(for: target, at: previousSignal) {
             // Don't average a new weak packet with strong packets from before a long absence.
             target.samples.removeAll()
@@ -744,35 +758,28 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         target.signal = Signal(time: now, raw: rssi, smoothed: estimatedRSSI, connectedRead: target.lastRead != nil)
         let firstReading = target.visibleRSSI == nil
         target.visibleRSSI = estimatedRSSI
-        let returned = (becameNearby || estimatedRSSI >= lockRSSI) && departedUUIDs.remove(uuid) != nil
+        if qualifies { departedUUIDs.remove(uuid) }
         // Time spent waiting for the first packet is not an advertising interval.
-        if !becameNearby, scanPhase == .continuous, target.policy != .eligible, rssi >= lockRSSI,
+        if !becameNearby, scanPhase == .continuous, target.policy != .eligible, qualifies,
            let scanStartedAt, let previousSignal, previousSignal >= scanStartedAt {
             target.timing.record(gap: now - previousSignal, at: now)
         }
-        if nearbyUUIDs.contains(uuid) {
-            let isSamplingAdvertisement = if case .sampling = scanPhase { target.lastRead == nil } else { false }
-            let checkingSample = isSamplingAdvertisement || (target.confirmation?.failedSamples ?? 0) > 0
-            let qualifiesByAverage = estimatedRSSI >= lockRSSI && (!checkingSample || target.samples.count >= 2)
-            // First arming uses only the user's threshold. A packet meeting even
-            // the strictest setting also qualifies immediately on later samples.
-            if becameNearby || rssi >= Self.thresholds[0] || qualifiesByAverage {
-                target.recovery = nil
-                if let cancelled = target.confirmation {
-                    target.confirmation = nil
-                    bleLog.notice("Signal recovered. Device=\(uuid.logID) elapsed=\(now - cancelled.startedAt)s")
-                }
-                if isSamplingAdvertisement, qualifiedInWindow.insert(uuid).inserted,
-                   advertisementTargets.isSubset(of: qualifiedInWindow) {
-                    advanceScanPhase(at: now)
-                }
-            } else if !checkingSample, target.confirmation == nil {
-                let confirmation = Confirmation(startedAt: now, window: windowLength(for: target, at: now))
-                bleLog.notice("Weak signal. Device=\(uuid.logID) window=\(confirmation.window)s")
-                target.confirmation = confirmation
+        if qualifies {
+            target.recovery = nil
+            if let cancelled = target.confirmation {
+                target.confirmation = nil
+                bleLog.notice("Signal recovered. Device=\(uuid.logID) elapsed=\(now - cancelled.startedAt)s")
             }
+            if sampling, !becameNearby, qualifiedInWindow.insert(uuid).inserted,
+               advertisementTargets.isSubset(of: qualifiedInWindow) {
+                advanceScanPhase(at: now)
+            }
+        } else if !sampling, nearbyUUIDs.contains(uuid), target.confirmation == nil, estimatedRSSI < lockRSSI {
+            let confirmation = Confirmation(startedAt: now, window: windowLength(for: target, at: now))
+            bleLog.notice("Weak signal. Device=\(uuid.logID) window=\(confirmation.window)s")
+            target.confirmation = confirmation
         }
-        checkConfirmations(at: now, statusChanged: becameNearby || returned || firstReading)
+        checkConfirmations(at: now, statusChanged: becameNearby || recovered || firstReading)
         considerSampling(at: now)
     }
 
@@ -1039,11 +1046,13 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     private func restartInterruptedScan() {
+        let wasConfirming = isConfirmingDeparture
         for uuid in advertisementTargets {
             targets[uuid]?.confirmation = nil
         }
         scanStartedAt = nil
         resumeContinuousScanning()
+        if wasConfirming && !isConfirmingDeparture { delegate?.monitoringDidChange() }
     }
 
     override init() {

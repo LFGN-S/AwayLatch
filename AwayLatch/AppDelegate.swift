@@ -49,6 +49,161 @@ private final class StatusHeader: NSView {
     }
 }
 
+@MainActor
+private enum MonitoringOption: String {
+    case threshold = "lockRSSI"
+    case confirmation = "departureConfirmationTime"
+
+    var presets: [Int] { self == .threshold ? BLE.thresholds : BLE.confirmationOptions }
+    var range: ClosedRange<Int> { self == .threshold ? BLE.thresholdRange : BLE.confirmationRange }
+    var fallback: Int { self == .threshold ? BLE.defaultThreshold : BLE.defaultConfirmation }
+    var title: String { t(self == .threshold ? "lock_rssi" : "departure_confirmation_time") }
+
+    func formatted(_ value: Int) -> String {
+        String(format: t(self == .threshold ? "signal_value" : "seconds"), value)
+            .replacingOccurrences(of: "-", with: "−")
+    }
+
+    func parse(_ input: String) -> Int? {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: .widthInsensitive, locale: .current)
+        if self == .threshold, text.first == "-" || text.first == "−" { text.removeFirst() }
+        guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }), let magnitude = Int(text) else { return nil }
+        let value = self == .threshold ? -magnitude : magnitude
+        return range.contains(value) ? value : nil
+    }
+}
+
+/// A modeless editor keeps the existing monitoring run loop active while typing.
+private final class ValueEditor: NSPanel, NSTextFieldDelegate {
+    private let field = NSTextField()
+    private let sign = NSTextField(labelWithString: t("minus_sign"))
+    private let unit = NSTextField(labelWithString: "")
+    private let hint = NSTextField(labelWithString: "")
+    private let save = NSButton(title: t("save"), target: nil, action: nil)
+    private var option = MonitoringOption.threshold
+    private var commit: ((Int) -> Void)?
+
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 304, height: 132),
+                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        field.delegate = self
+        field.controlSize = .large
+        field.font = .monospacedDigitSystemFont(ofSize: 19, weight: .medium)
+        field.alignment = .center
+        sign.font = .systemFont(ofSize: 19)
+        unit.textColor = .secondaryLabelColor
+        hint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        hint.textColor = .systemRed
+        let cancel = NSButton(title: t("cancel"), target: self, action: #selector(cancelOperation(_:)))
+        cancel.keyEquivalent = "\u{1b}"
+        save.target = self
+        save.action = #selector(submit)
+        save.keyEquivalent = "\r"
+        let actions = NSStackView(views: [cancel, save])
+        actions.spacing = 8
+        guard let view = contentView else { return }
+        for child in [sign, field, unit, hint, actions] as [NSView] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(child)
+        }
+        NSLayoutConstraint.activate([
+            field.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            field.topAnchor.constraint(equalTo: view.topAnchor, constant: 19),
+            field.widthAnchor.constraint(equalToConstant: 102),
+            sign.trailingAnchor.constraint(equalTo: field.leadingAnchor, constant: -6),
+            sign.centerYAnchor.constraint(equalTo: field.centerYAnchor),
+            unit.leadingAnchor.constraint(equalTo: field.trailingAnchor, constant: 8),
+            unit.centerYAnchor.constraint(equalTo: field.centerYAnchor),
+            hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            hint.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 7),
+            actions.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
+            actions.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -16),
+            cancel.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
+            save.widthAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        ])
+        initialFirstResponder = field
+    }
+
+    func present(_ option: MonitoringOption, value: Int, commit: @escaping (Int) -> Void) {
+        self.option = option
+        self.commit = commit
+        title = option.title
+        field.setAccessibilityLabel(title)
+        sign.isHidden = option != .threshold
+        unit.stringValue = t(option == .threshold ? "dbm_unit" : "seconds_unit")
+        hint.stringValue = String(format: t("custom_range"), option.formatted(option.range.lowerBound),
+                                  option.formatted(option.range.upperBound))
+        field.stringValue = String(abs(value))
+        validateInput()
+        if !isVisible { center() }
+        NSApp.activate()
+        makeKeyAndOrderFront(nil)
+        makeFirstResponder(field)
+        field.selectText(nil)
+    }
+
+    private func validateInput() {
+        let value = option.parse(field.stringValue)
+        // A pasted sign is already shown outside the field.
+        if option == .threshold, let value, field.stringValue.contains(where: { "-−－".contains($0) }) {
+            field.stringValue = String(abs(value))
+        }
+        save.isEnabled = value != nil
+        hint.isHidden = save.isEnabled
+    }
+
+    func controlTextDidChange(_ notification: Notification) { validateInput() }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
+            guard let current = option.parse(field.stringValue) else { return true }
+            let next = current + (selector == #selector(NSResponder.moveUp(_:)) ? 1 : -1)
+            if option.range.contains(next) {
+                field.stringValue = String(abs(next))
+                validateInput()
+                field.selectText(nil)
+            }
+        case #selector(NSResponder.insertNewline(_:)): submit()
+        case #selector(NSResponder.cancelOperation(_:)): cancelOperation(nil)
+        default: return false
+        }
+        return true
+    }
+
+    // This menu bar app has no Edit menu to route standard text shortcuts.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           let editor = field.currentEditor() {
+            switch event.charactersIgnoringModifiers {
+            case "v": editor.paste(nil)
+            case "c": editor.copy(nil)
+            case "x": editor.cut(nil)
+            case "a": editor.selectAll(nil)
+            default: return super.performKeyEquivalent(with: event)
+            }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc private func submit() {
+        guard let value = option.parse(field.stringValue) else { validateInput(); return }
+        let action = commit
+        close()
+        action?(value)
+    }
+
+    override func cancelOperation(_ sender: Any?) { close() }
+
+    override func close() {
+        commit = nil
+        super.close()
+    }
+}
+
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate, BLEDelegate {
     private struct Departure {
@@ -73,7 +228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private static let screenDidLock = Notification.Name("com.apple.screenIsLocked")
     private static let screenDidUnlock = Notification.Name("com.apple.screenIsUnlocked")
-    private static let confirmationKey = "departureConfirmationTime"
+    private lazy var valueEditor = ValueEditor()
+    private var settingsPending = false
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let ble = BLE()
     private let mainMenu = NSMenu()
@@ -168,18 +324,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
         } else if menu === historyMenu {
             loadHistory()
-        } else {
-            let selectedTag: Int
-            if menu === lockRSSIMenu {
-                selectedTag = ble.lockRSSI
-            } else if menu === confirmationMenu {
-                selectedTag = Int(ble.confirmationTime)
-            } else {
-                return
-            }
-            for item in menu.items {
-                item.state = item.tag == selectedTag ? .on : .off
-            }
+        } else if menu === lockRSSIMenu {
+            updateOptions(menu, for: .threshold)
+        } else if menu === confirmationMenu {
+            updateOptions(menu, for: .confirmation)
         }
     }
 
@@ -250,7 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func signalValue(_ rssi: Int) -> String {
-        String(format: t("signal_value"), rssi).replacingOccurrences(of: "-", with: "−")
+        MonitoringOption.threshold.formatted(rssi)
     }
 
     private func deviceTitle(_ name: String, info: LEDeviceInfo, selected: UUID? = nil) -> String {
@@ -405,6 +553,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func monitoringDidChange() {
         discardRecoveredDepartures()
+        if settingsPending, pendingLock == nil, !ble.isConfirmingDeparture {
+            // Let this BLE callback (and any queued screen saver event) finish first.
+            DispatchQueue.main.async { [weak self] in self?.applySettingsIfReady() }
+        }
         updateMonitoringActivity()
         refreshSelectedRows()
         let title: String
@@ -841,15 +993,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if activeSession { restoreSession() } else { suspendSession() }
     }
 
-    @objc private func setLockRSSI(_ item: NSMenuItem) {
-        prefs.set(item.tag, forKey: "lockRSSI")
-        failedLock = nil
-        ble.lockRSSI = item.tag
+    private func savedValue(_ option: MonitoringOption) -> Int {
+        let value = prefs.integer(forKey: option.rawValue)
+        return option.range.contains(value) ? value : option.fallback
     }
 
-    @objc private func setConfirmationTime(_ item: NSMenuItem) {
-        prefs.set(item.tag, forKey: Self.confirmationKey)
-        ble.confirmationTime = Double(item.tag)
+    private func saveValue(_ value: Int, for option: MonitoringOption) {
+        guard option.range.contains(value), savedValue(option) != value else { return }
+        prefs.set(value, forKey: option.rawValue)
+        settingsPending = true
+        applySettingsIfReady()
+    }
+
+    private func applySettingsIfReady() {
+        guard settingsPending else { return }
+        if pendingLock == nil, !ble.isConfirmingDeparture {
+            settingsPending = false
+            let threshold = savedValue(.threshold)
+            if threshold != ble.lockRSSI { failedLock = nil }
+            ble.configure(threshold: threshold, seconds: savedValue(.confirmation))
+        }
+        updateSettingTitles()
+    }
+
+    @objc private func selectOption(_ sender: NSMenuItem) {
+        guard let option = sender.representedObject as? MonitoringOption else { return }
+        saveValue(sender.tag, for: option)
+    }
+
+    @objc private func editOption(_ sender: NSMenuItem) {
+        guard let option = sender.representedObject as? MonitoringOption else { return }
+        valueEditor.present(option, value: savedValue(option)) { [weak self] value in
+            self?.saveValue(value, for: option)
+        }
     }
 
     @objc private func toggleUseScreensaver(_ item: NSMenuItem) {
@@ -1116,7 +1292,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private func updateSettingTitles() {
         let threshold = signalValue(ble.lockRSSI)
-        let seconds = String(format: t("seconds"), Int(ble.confirmationTime))
+        let seconds = MonitoringOption.confirmation.formatted(Int(ble.confirmationTime))
+        lockRSSIItem.toolTip = savedValue(.threshold) != ble.lockRSSI ? t("apply_next_round") : nil
+        confirmationItem.toolTip = savedValue(.confirmation) != Int(ble.confirmationTime) ? t("apply_next_round") : nil
         let items = [(lockRSSIItem, t("lock_rssi"), threshold), (confirmationItem, t("departure_confirmation_time"), seconds)]
         let font = NSFont.menuFont(ofSize: 0)
         let digits = NSFont.monospacedDigitSystemFont(ofSize: font.pointSize, weight: .regular)
@@ -1131,12 +1309,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    private func addOptions(to menu: NSMenu, values: [Int], title: (Int) -> String, action: Selector) {
+    private func addOptions(to menu: NSMenu, for option: MonitoringOption) {
         menu.delegate = self
-        for value in values {
-            let item = menu.addItem(withTitle: title(value), action: action, keyEquivalent: "")
+        for value in option.presets {
+            let item = menu.addItem(withTitle: option.formatted(value), action: #selector(selectOption(_:)), keyEquivalent: "")
             item.target = self
+            item.representedObject = option
             item.tag = value
+        }
+        menu.addItem(.separator())
+        let custom = menu.addItem(withTitle: t("custom"), action: #selector(editOption(_:)), keyEquivalent: "")
+        custom.target = self
+        custom.representedObject = option
+    }
+
+    private func updateOptions(_ menu: NSMenu, for option: MonitoringOption) {
+        let value = savedValue(option)
+        let custom = !option.presets.contains(value)
+        for item in menu.items where !item.isSeparatorItem {
+            if item.action == #selector(editOption(_:)) {
+                item.title = custom ? t("custom") + "   " + option.formatted(value) : t("custom")
+                item.state = custom ? .on : .off
+            } else {
+                item.state = item.tag == value ? .on : .off
+            }
         }
     }
 
@@ -1152,13 +1348,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         lockRSSIItem.title = t("lock_rssi")
         lockRSSIItem.submenu = lockRSSIMenu
         mainMenu.addItem(lockRSSIItem)
-        addOptions(to: lockRSSIMenu, values: BLE.thresholds, title: signalValue, action: #selector(setLockRSSI(_:)))
+        addOptions(to: lockRSSIMenu, for: .threshold)
 
         confirmationItem.title = t("departure_confirmation_time")
         confirmationItem.submenu = confirmationMenu
         mainMenu.addItem(confirmationItem)
-        addOptions(to: confirmationMenu, values: BLE.confirmationOptions,
-                   title: { String(format: t("seconds"), $0) }, action: #selector(setConfirmationTime(_:)))
+        addOptions(to: confirmationMenu, for: .confirmation)
         mainMenu.addItem(.separator())
 
         let screensaver = mainMenu.addItem(withTitle: t("use_screensaver_to_lock"), action: #selector(toggleUseScreensaver(_:)), keyEquivalent: "")
@@ -1185,13 +1380,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusItem.menu = mainMenu
     }
 
-    private func restoreMonitoringPreferences() {
-        let threshold = prefs.integer(forKey: "lockRSSI")
-        ble.lockRSSI = BLE.thresholds.contains(threshold) ? threshold : BLE.defaultThreshold
-        let seconds = prefs.integer(forKey: Self.confirmationKey)
-        ble.confirmationTime = Double(BLE.confirmationOptions.contains(seconds) ? seconds : BLE.defaultConfirmation)
-    }
-
     func applicationWillFinishLaunching(_ notification: Notification) {
         let workspace = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.sessionDidResignActiveNotification] {
@@ -1207,7 +1395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         ActivityLog.maintain(force: true)
         NSApp.setActivationPolicy(.accessory)
         constructMenu()
-        restoreMonitoringPreferences()
+        ble.configure(threshold: savedValue(.threshold), seconds: savedValue(.confirmation))
 
         let savedDevices = prefs.stringArray(forKey: "devices") ?? []
         let selected = Set(savedDevices.compactMap(UUID.init(uuidString:)))

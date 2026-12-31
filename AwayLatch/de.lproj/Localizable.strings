@@ -69,3 +69,11 @@
 "today" = "Heute";
 "yesterday" = "Gestern";
 "quit_auth_unavailable" = "Authentifizierung ist nicht verfügbar. AwayLatch bleibt geöffnet.";
+"custom" = "Eigener Wert…";
+"cancel" = "Abbrechen";
+"save" = "Sichern";
+"seconds_unit" = "s";
+"custom_range" = "Ganze Zahl von %@ bis %@";
+"apply_next_round" = "Wird nach der laufenden Bestätigung angewendet.";
+"dbm_unit" = "dBm";
+"minus_sign" = "−";

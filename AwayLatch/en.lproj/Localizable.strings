@@ -69,3 +69,11 @@
 "today" = "Today";
 "yesterday" = "Yesterday";
 "quit_auth_unavailable" = "Authentication is unavailable. AwayLatch will stay open.";
+"custom" = "Custom…";
+"cancel" = "Cancel";
+"save" = "Save";
+"seconds_unit" = "s";
+"custom_range" = "Enter an integer from %@ to %@.";
+"apply_next_round" = "Applies after the current confirmation.";
+"dbm_unit" = "dBm";
+"minus_sign" = "−";
