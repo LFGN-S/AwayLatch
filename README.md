@@ -1,16 +1,102 @@
+<img align="right" width="84" height="84" alt="" src="AwayLatch/Images.xcassets/AppIcon.appiconset/default.png">
+
 # AwayLatch
 
-AwayLatch locks your Mac when a monitored Bluetooth Low Energy device moves away. It runs in the menu bar and works with devices such as an Apple Watch or iPhone.
+[简体中文](README.zh-cn.md) · [Build from source](#build-from-source) · [Tune the settings](#tune-the-settings) · [Design principles](#design-principles)
 
-[简体中文](README.zh-cn.md)
+AwayLatch runs in the macOS menu bar. Choose a Bluetooth Low Energy (BLE) device you carry, such as an Apple Watch or iPhone. Once AwayLatch detects it nearby, a sustained drop or loss of signal triggers a screen lock request. **AwayLatch never unlocks your Mac.**
 
-## Install from source
+**3.1.0** · macOS 15.6 or later · Apple silicon and Intel · [MIT license](LICENSE)
 
-This repository distributes source code only. AwayLatch 3.1.0 was built with Xcode 27.3. You need a Mac with Bluetooth Low Energy support running macOS 15.6 or later.
+## First run
 
-1. Clone the repository or choose **Code → Download ZIP** on GitHub and extract the source.
-2. Run the command below from the project root to build a universal app for Apple silicon and Intel Macs.
-3. Quit any running copy of AwayLatch. Move `build/DerivedData/Build/Products/Release/AwayLatch.app` to Applications and open it.
+1. **Allow Bluetooth access.** If you previously declined, choose “Allow Bluetooth Access…” at the top of the menu. Notifications are optional. Enable them to see which device triggered a confirmed lock.
+2. **Start with one device.** Open “Devices” and select something you take with you. The menu lists paired devices by default. “Include Other Nearby Devices” expands the list without changing your selection. If names match, check the short IDs before selecting.
+3. **Wait for “Monitoring” at your desk.** Start with **−70 dBm and 10 seconds**. Walk away with the device, then check “Lock History” when you return to see what triggered the request and whether macOS locked the screen.
+
+**Any ready device can trigger a lock.** “Monitoring (1/2)” means one of two selected devices is ready. Walking away with a ready watch can lock your Mac even if your phone stays on the desk.
+
+Selected devices stay at the top and can be deselected while offline. Deselect all devices to stop background monitoring. Quitting requires Touch ID or a password. If authentication is unavailable, the app stays open. Shutdown and restart are exempt.
+
+## Tune the settings
+
+| Menu item | Default | Presets | Custom range (whole numbers) |
+| --- | ---: | --- | --- |
+| Lock Threshold | −70 dBm | −60, −65, −70, −75, −80 | −100 to −45 dBm |
+| Confirmation | 10 s | 10, 60, 120, 180, 300 | 10 to 1200 s |
+
+**A threshold closer to zero requires a stronger signal.** At −70 dBm, both −68 and −70 qualify. A reading of −74 falls short. Watch the readings where you usually sit and adjust one setting at a time.
+
+| What you notice | What to try first |
+| --- | --- |
+| “Away” locks while you’re at your desk | Lower the threshold from −70 to −75 dBm to allow a weaker signal. |
+| Brief signal gaps cause “Lost” locks | Increase the confirmation time. This also delays locking when you leave. |
+| The signal often qualifies after you walk away | Try −65 dBm, then make sure the device still becomes ready at your desk. |
+| A device stays on “Waiting” or “Waiting for reading” | Check Bluetooth access and the device row for readings. Even a connected device needs a qualifying reading to become ready. |
+
+Choose “Custom…” at the bottom of either submenu. The threshold field includes the minus sign. Type `68` or paste `−68` for −68 dBm. ↑ and ↓ adjust the signed value by one. Press Return to save or Esc to cancel. Entering a preset value selects that preset. Monitoring stays active at −100 dBm.
+
+Monitoring continues while you edit. During departure confirmation or a pending lock request, **the main menu shows the active values and the submenus mark the saved values**. The latest settings take effect when the current checks finish. After a threshold change, each device must qualify again.
+
+- **Lock with Screen Saver** is off by default. AwayLatch requests a lock directly after confirming departure. Turn this on to start the screen saver instead. The [macOS Lock Screen settings](https://support.apple.com/guide/mac-help/mh11784/mac) determine when a password is required.
+- **Open at Login** reflects the system registration. If approval is pending, select it to open System Settings.
+
+## Design principles
+
+1. **Establish presence before detecting departure.** Selections are saved by Bluetooth UUID. After a restart, wake or unlock, each device needs a fresh qualifying reading. A device that stays absent cannot repeatedly trigger locks.
+2. **Use one threshold for readiness and recovery.** During continuous monitoring, AwayLatch smooths up to five recent readings. A weak signal or a sustained gap starts confirmation. Switching between the two keeps the original timer. One valid reading at or above the threshold cancels that device’s timer and starts a new average.
+3. **Track devices independently and combine simultaneous departures.** One device’s recovery leaves the others’ timers intact. The menu shows the earliest visible countdown after a short delay (2 seconds at the default, 5 seconds otherwise). The last 5 seconds appear beside the menu bar icon.
+4. **Scan only when needed.** The 10-second setting listens continuously. Longer settings allow sampling when signals are stable. Background monitoring pauses during screen lock, sleep and inactive sessions. The menu reuses existing readings.
+5. **Verify the outcome with macOS.** Bluetooth readings tell AwayLatch when to request a lock. Starting the screen saver alone cannot confirm a lock. Only a confirmed lock produces a success notification.
+
+### Why did the countdown disappear?
+
+In a simulation of 3.1.0, we set the threshold to −70 dBm and confirmation to 10 seconds. The device qualified at second 0 with −70 dBm. It then reported −74 dBm every second except at second 10.
+
+| Reading at second 10 | Effect on confirmation | Departure detected |
+| --- | --- | --- |
+| −71 dBm | The timer keeps running from second 1 | Second 11 |
+| −70 dBm | The timer is cancelled and starts again at second 11 | Second 21 |
+
+The table shows when AwayLatch detected a departure. **A 10-second setting does not guarantee a locked screen 10 seconds after you leave.** Repeated qualifying readings near the threshold can postpone a lock indefinitely. To lock immediately, press [Control–Command–Q](https://support.apple.com/en-us/102650).
+
+<details>
+<summary>How does sampling affect timing?</summary>
+
+When conditions allow, scans start a quarter of the confirmation time apart. A 90-second setting gives a 22.5-second interval. It can take up to another interval to reach the first missed scan. A brief return between scans can go undetected.
+
+Only a ready device can accumulate misses. A miss requires a full window without a qualifying reading. AwayLatch counts from the start of that device’s first missed scan. After three consecutive misses, continuous listening resumes for at least two windows. A scan can end early once every device monitored by advertisement qualifies. Scanning is continuous during initial discovery, while “Devices” is open or when the windows are too long for sampling.
+
+</details>
+
+## Read the lock history
+
+“Lock History” groups up to 10 automatic lock results from the last 14 days by date. **Check the lock result first, then the reason for each device.**
+
+| Field | Meaning |
+| --- | --- |
+| Confirmed / Unconfirmed | Whether AwayLatch observed a locked session within the time allowed. For “Unconfirmed”, check the Mac’s actual state and, if using the screen saver, the password delay. |
+| Retried | A second attempt was made and the lock was confirmed. |
+| Away | There was a recent reading when the device was judged to have left, but the signal had yet to recover. Signal strength cannot tell you the exact distance. |
+| Lost | No valid reading arrived in the final observation window. The signal may have disappeared partway through confirmation. |
+
+Select an entry for the lock method, last raw and smoothed signal strength (RSSI), reading source and age, threshold, configured and elapsed confirmation times, and missed scan windows. The timestamp marks the outcome. The signal snapshot captures the earlier departure decision.
+
+AwayLatch retries at most once. It allows up to 10 seconds for macOS to confirm a direct lock or 65 seconds when using the screen saver. These limits are separate from your Bluetooth confirmation setting.
+
+### Local data and privacy
+
+“Show Logs in Finder” opens `~/Library/Application Support/AwayLatch/Logs/`. AwayLatch does not upload these files.
+
+- `locks-v3.jsonl` contains lock results, device labels and signal snapshots. Redact names before sharing records or screenshots.
+- Daily `YYYY-MM-DD.log` diagnostics use short identifiers that change between launches. They omit device names and full identifiers.
+- Both roll off after 14 days. Cleanup runs at launch, on session restoration and periodically during monitoring. Device selections and names live separately in local preferences. macOS manages its own unified log.
+
+## Build from source
+
+This repository distributes source only. You’ll need a Mac with BLE support and Xcode. Version 3.1.0 was built with Xcode 27.3 using ad hoc signing. Apple has not notarized the app. Direct locking uses a private macOS interface that may change in a system update.
+
+Clone the [repository](https://github.com/LFGN-S/AwayLatch) or choose “Code” → “Download ZIP” and extract it. Run this command from the project root to build a universal app.
 
 ```sh
 xcodebuild -project AwayLatch.xcodeproj -scheme AwayLatch \
@@ -18,81 +104,8 @@ xcodebuild -project AwayLatch.xcodeproj -scheme AwayLatch \
   -derivedDataPath build/DerivedData 'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO build
 ```
 
-The project uses ad hoc signing and has not been notarized by Apple. For development, open `AwayLatch.xcodeproj`, select the **AwayLatch** scheme and **My Mac**, and choose **Product → Run**.
-
-## Using AwayLatch
-
-Allow Bluetooth access on first launch. If you previously denied access, choose **Allow Bluetooth Access…** at the top of the menu or open **System Settings → Privacy & Security → Bluetooth**. Allow notifications to see which device triggered a lock.
-
-Open **Devices** and select one or more nearby devices. The menu shows devices macOS reports as paired by default. Turn on **Include Other Nearby Devices** to find additional devices. Selected devices stay at the top and can be deselected even when offline.
-
-- A dot and a text label show the current status. With one device selected, the header shows its name and a signal snapshot when available. The main menu also shows the current threshold and confirmation time.
-- “Monitoring” means the single selected device is ready. “Monitoring (1/2)” means one of two selected devices is ready. Any ready device can independently trigger a lock.
-- Rows show signal strength when available, for example “Watch · −56 dBm”. A selected device that has yet to qualify shows “Waiting” or, when connected without a reading, “Waiting for reading”. Rows update in place when a reading appears or expires or readiness changes.
-- Hover over a unique name match for a hint about the paired entry. Names are only a guide. AwayLatch saves your selection by Bluetooth UUID. If several devices share a name, turn on **Include Other Nearby Devices** and use the short IDs to tell them apart.
-
-Menus follow the preferred languages in macOS, with English as the fallback.
-
-## Settings
-
-| Option | Behavior |
-| --- | --- |
-| Lock Threshold | Choose −60, −65, −70, −75, or −80 dBm, or enter a whole number from −100 to −45 dBm. The default is −70 dBm. Values closer to zero require a stronger signal. |
-| Confirmation | Choose 10, 60, 120, 180, or 300 seconds, or enter 10 to 1200 whole seconds. The default of 10 seconds uses continuous scanning. Longer settings use sampled scans when possible. |
-| Lock with Screen Saver | Starts the screen saver. The macOS Lock Screen settings control when a password is required. Leave this off to request an immediate lock. |
-| Open at Login | Reflects the system’s registration status. If approval is pending, choose this item to open System Settings. |
-| Lock History | See up to 10 recent automatic lock results from the last 14 days, grouped by date. Select a row for details or use “Show Logs in Finder” at the bottom for the full history. |
-
-Choose “Custom…” at the bottom of either submenu. The threshold field already shows the minus sign. Type 68 or paste −68 for −68 dBm. Up and Down adjust the signed value by one. Press Return to save or Esc to cancel. Invalid input shows the allowed range. Entering a preset value selects that preset. Monitoring remains active at −100 dBm.
-
-Editing leaves monitoring active. Changing the threshold requires devices to qualify again. If a departure or system lock request is in progress, it keeps its original settings until the round ends. The main menu shows the active values and the submenus mark your latest saved choices. Valid custom values persist across launches.
-
-## Design
-
-### Device identity and signal sources
-
-[LEDeviceInfo.swift](AwayLatch/LEDeviceInfo.swift) uses system addresses in memory to remove duplicate pairing rows while keeping separate devices with the same name. [BLE.swift](AwayLatch/BLE.swift) merges advertisements and peripherals already connected to macOS by Core Bluetooth UUID, querying Device Information, Battery, and Human Interface services. Pairing addresses only deduplicate the system list. Monitoring always follows the selected UUID.
-
-Some mice stop advertising once connected. “Connected” describes the system link. A device needs a valid signal measurement to become ready. AwayLatch requests its own connection only for eligible peripherals the user selects. It reads connected RSSI every 2 seconds, allows 4.5 seconds before treating the signal as missing, and falls back to advertisements when reads time out. A paired row without a usable BLE identifier remains unavailable for selection.
-
-After a brief disconnection or when departure confirmation begins, AwayLatch rechecks system connections. If an eligible accessory has reconnected to macOS, AwayLatch can make up to two early attempts to restore its local connection during cooldown. Attempts are at least 6 seconds apart. Reconnecting preserves the departure deadline. Only a qualifying signal cancels confirmation.
-
-### Independent departure detection
-
-1. **Waiting for proximity.** At startup, after unlocking or waking, and on return, a single valid reading at or above the selected threshold makes a device ready. Both −70 and −62 dBm qualify at −70 dBm. Selecting a device alone never locks the Mac.
-2. **Ready.** Under continuous monitoring, AwayLatch smooths up to five recent readings and discards stale samples after a long gap. Weak signal and silence share a confirmation deadline. Alternating between the two preserves that deadline.
-3. **Recovery or departure.** One valid reading at or above the selected threshold cancels that device’s confirmation and starts a fresh average. Any ready device can trigger a lock. AwayLatch groups all departures confirmed in one round before requesting a lock. Unlocking preserves selections and resets readiness for each device. A device that remains absent cannot repeatedly trigger a lock.
-
-**Fluctuating signal can postpone locking indefinitely.** For example, with a −70 dBm threshold and a 120-second confirmation time, a reading of −70 dBm every 110 seconds during continuous monitoring cancels each confirmation even if all other readings are −74 dBm. Use the system lock command when you need to lock immediately.
-
-The clock icon and countdown appear after 2 seconds of sustained confirmation at the 10-second setting, or 5 seconds at longer settings. The menu identifies the device with the earliest deadline among those past this display delay and shows its remaining time. During the final 5 seconds, digits appear beside the menu bar icon. The delay does not change when the Mac locks. A qualifying signal immediately clears that device’s countdown.
-
-If A leaves and triggers a lock, B can trigger the next lock as soon as B qualifies after unlocking. When A returns and qualifies, both devices can independently trigger another lock.
-
-### Scanning and power
-
-When stable signals allow sampling, rounds start a quarter of the confirmation time apart. A 90-second setting gives 22.5-second intervals, and 1200 seconds gives 300-second intervals. Reaching the first missed round after departure can take up to another sampling interval. Window estimates use advertisement gaps during continuous listening, excluding the wait for the first packet. An unusually long gap needs corroboration before it changes the estimate. A round may end early once every advertisement target qualifies. Devices that have yet to qualify share these windows for rediscovery. A brief return between windows may go undetected.
-
-Only ready devices accumulate misses. A full window without a qualifying reading counts as one miss. After three consecutive misses, continuous listening resumes. The deadline runs from the **start of the first missed round** for that device, with at least two windows of uninterrupted listening at the end. Both sampled checks and their final continuous phase accept one valid reading at or above the selected threshold.
-
-Continuous scanning is used during initial discovery, when the windows cannot fit, and while the device submenu is open. Scanning stops if all targets supply active readings. The header and device rows use the same snapshot and request no extra scans. If a full window yields no readings, the old value disappears from both views while the last measurement stays available for the lock record. Background monitoring pauses when the screen locks, the Mac sleeps, the session becomes inactive, or no devices are selected. You can open the device submenu to discover devices with no selection.
-
-### System confirmation and local records
-
-[AppDelegate.swift](AwayLatch/AppDelegate.swift) coordinates monitoring, lock requests, and the menu. It distinguishes starting the screen saver from confirming a lock. If startup fails or the lock is unconfirmed after about 2 seconds, it rechecks 1 second later and retries at most once. It avoids restarting a running saver. Returning devices cancel their pending departures, and stopping monitoring cancels the request. A late system confirmation can arrive within 10 seconds for direct locks or 65 seconds for the screen saver. When the saver exits, AwayLatch gives macOS up to another 0.75 seconds to confirm the lock within the original deadline. If the screen remains unlocked, AwayLatch records the request as “Unconfirmed” and starts a separate request for any new departures during that check that are still active. The app sends one success notification only after confirmation.
-
-[ActivityLog.swift](AwayLatch/ActivityLog.swift) keeps local files in `AwayLatch/Logs` under the user’s Application Support directory. Diagnostics use short per-process identifiers. The v3 lock history, `locks-v3.jsonl`, stores the result time, method, confirmation and retry status, plus the name, reason, and signal snapshot for each triggering device. When all entries refer to one device, its name appears once at the top. The menu marks unconfirmed locks as “Unconfirmed” and successful retries as “Retried”.
-
-“Away” means there was a recent reading when confirmation ended, but the device had yet to meet the recovery criteria. “Lost” means there was no valid reading in the final observation window. Weak signal and silence can alternate during confirmation, so the elapsed time alone does not tell you how long the device was silent. A request involving several devices can show both reasons.
-
-Select an entry to see the last raw and smoothed RSSI, reading source and age, threshold, configured and elapsed confirmation times, and missed scan windows for each device at the time of the BLE decision. The window expands to fit the details and scrolls only when they exceed the available screen height. A damaged signal snapshot leaves the device and reason visible.
-
-V3 lock history and diagnostics roll off after 14 days. Cleanup checks timestamps at launch and on session restoration, then about once an hour via the monitoring watchdog. The menu reuses the latest ten results, refreshes asynchronously when the history file changes, and regroups entries as the day changes. AwayLatch does not upload these files. macOS manages its own unified log separately.
-
-Launching a duplicate leaves the existing instance in control. Quitting requires owner authentication. If authentication is unavailable, AwayLatch stays open. System shutdown and restart remain exempt.
+Quit any running copy, move `build/DerivedData/Build/Products/Release/AwayLatch.app` to Applications and open it. For development, open `AwayLatch.xcodeproj`, select the “AwayLatch” scheme and “My Mac”, then choose “Product” → “Run”. The [maintainer guide](AGENTS.md) covers implementation details and regression checks in Chinese.
 
 ## Credits and license
 
-AwayLatch is based on BLELock by Shawn Rain, which was based on BLEUnlock by Takeshi Sone. [BLELock](https://github.com/ShawnRn/BLELock) · [BLEUnlock](https://github.com/ts1/BLEUnlock)
-
-Licensed under the MIT License. [LICENSE](LICENSE)
+AwayLatch builds on [BLELock](https://github.com/ShawnRn/BLELock) by Shawn Rain, which builds on [BLEUnlock](https://github.com/ts1/BLEUnlock) by Takeshi Sone. AwayLatch is available under the [MIT license](LICENSE).
