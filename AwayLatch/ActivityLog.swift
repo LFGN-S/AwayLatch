@@ -11,19 +11,39 @@ struct ActivityLog: Sendable {
     struct Lock: Codable, Sendable, Equatable {
         struct Trigger: Codable, Sendable, Equatable {
             let device: String
-            let evidence: DepartureEvidence
+            let reason: DepartureReason
+            let signal: DepartureEvidence?
+
+            init(device: String, reason: DepartureReason, signal: DepartureEvidence) {
+                self.device = device
+                self.reason = reason
+                self.signal = signal
+            }
+
+            init(from decoder: Decoder) throws {
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                device = try fields.decode(String.self, forKey: .device)
+                reason = try fields.decode(DepartureReason.self, forKey: .reason)
+                // A damaged measurement must not hide a valid device and reason.
+                signal = try? fields.decode(DepartureEvidence.self, forKey: .signal)
+            }
         }
 
         let date: Date
-        let device: String
-        let reason: String
         let confirmed: Bool
         let retried: Bool
-        // Previous versions only saved the summary above.
-        let usingSaver: Bool?
-        let triggers: [Trigger]?
+        let usingSaver: Bool
+        let triggers: [Trigger]
     }
 
+    struct History: Sendable, Equatable {
+        let records: [Lock]
+        fileprivate let modified: Date?
+        fileprivate let size: Int
+    }
+
+    private struct Timestamp: Decodable { let date: Date }
+    private static let historyFile = "locks-v3.jsonl"
     static let retention: TimeInterval = 14 * 24 * 60 * 60
     static let historyLimit = 10
     static let directory = URL.applicationSupportDirectory.appending(path: "AwayLatch/Logs", directoryHint: .isDirectory)
@@ -72,7 +92,7 @@ struct ActivityLog: Sendable {
             do {
                 var line = try encoder.encode(lock)
                 line.append(10)
-                append(line, to: "locks.jsonl")
+                append(line, to: historyFile)
             } catch { report(error) }
         }
     }
@@ -115,11 +135,11 @@ struct ActivityLog: Sendable {
         }
     }
 
-    static func history(_ completion: @escaping @MainActor @Sendable ([Lock]?) -> Void) {
+    static func history(reusing cached: History?, _ completion: @escaping @MainActor @Sendable (History?) -> Void) {
         queue.async {
             do {
-                let records = try recentLocks(in: directory, now: Date())
-                DispatchQueue.main.async { completion(records) }
+                let snapshot = try recentLocks(in: directory, now: Date(), reusing: cached)
+                DispatchQueue.main.async { completion(snapshot) }
             } catch {
                 report(error)
                 DispatchQueue.main.async { completion(nil) }
@@ -127,23 +147,31 @@ struct ActivityLog: Sendable {
         }
     }
 
-    // The serial writer appends one line per outcome. Menu reads never run maintenance.
-    static func recentLocks(in folder: URL, now: Date) throws -> [Lock] {
-        let file = folder.appending(path: "locks.jsonl")
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
-        let flags = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard flags.isRegularFile == true, flags.isSymbolicLink != true else { return [] }
+    // The serial queue checks file metadata before decoding any new records.
+    static func recentLocks(in folder: URL, now: Date, reusing cached: History? = nil) throws -> History {
+        let file = folder.appending(path: historyFile)
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            return History(records: [], modified: nil, size: 0)
+        }
+        let flags = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey])
+        guard flags.isRegularFile == true, flags.isSymbolicLink != true else { throw CocoaError(.fileReadUnknown) }
+        let modified = flags.contentModificationDate
+        let size = flags.fileSize ?? 0
+        let cutoff = now.addingTimeInterval(-retention)
+        if let cached, modified != nil, cached.modified == modified, cached.size == size {
+            return History(records: cached.records.filter { $0.date >= cutoff }, modified: modified, size: size)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let cutoff = now.addingTimeInterval(-retention)
         let data = try Data(contentsOf: file, options: .mappedIfSafe)
         var records = [Lock]()
         for line in data.split(separator: 10).reversed() {
-            guard let lock = try? decoder.decode(Lock.self, from: line), lock.date >= cutoff else { continue }
+            guard let lock = try? decoder.decode(Lock.self, from: line),
+                  lock.date >= cutoff, !lock.triggers.isEmpty else { continue }
             records.append(lock)
             if records.count == historyLimit { break }
         }
-        return records
+        return History(records: records, modified: modified, size: size)
     }
 
     // Only touch our own dated files. Trim the oldest partial day, not just whole days.
@@ -158,7 +186,7 @@ struct ActivityLog: Sendable {
         decoder.dateDecodingStrategy = .iso8601
         for file in files {
             let name = file.lastPathComponent
-            let history = name == "locks.jsonl"
+            let history = name == historyFile
             guard history || (name <= oldest && name.range(of: #"^\d{4}-\d\d-\d\d\.log$"#, options: .regularExpression) != nil) else { continue }
             let flags = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard flags.isRegularFile == true, flags.isSymbolicLink != true else { continue }
@@ -170,7 +198,7 @@ struct ActivityLog: Sendable {
             var kept = Data()
             for line in data.split(separator: 10) {
                 if history {
-                    guard let lock = try? decoder.decode(Lock.self, from: line), lock.date >= cutoff else { continue }
+                    guard let stamp = try? decoder.decode(Timestamp.self, from: line), stamp.date >= cutoff else { continue }
                 } else if line.prefix(20).lexicographicallyPrecedes(stamp.utf8) {
                     continue
                 }

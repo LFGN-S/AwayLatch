@@ -69,3 +69,6 @@
 "advertisement" = "BLE-Werbesignal";
 "elapsed" = "Tatsächliche Dauer";
 "missed_samples" = "Verpasste Scanfenster";
+"today" = "Heute";
+"yesterday" = "Gestern";
+"quit_auth_unavailable" = "Authentifizierung ist nicht verfügbar. AwayLatch bleibt geöffnet.";

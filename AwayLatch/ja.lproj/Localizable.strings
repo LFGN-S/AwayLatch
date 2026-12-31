@@ -69,3 +69,6 @@
 "advertisement" = "アドバタイズ";
 "elapsed" = "実際の確認時間";
 "missed_samples" = "検出失敗回数";
+"today" = "今日";
+"yesterday" = "昨日";
+"quit_auth_unavailable" = "現在、認証できません。AwayLatch は引き続き動作します。";

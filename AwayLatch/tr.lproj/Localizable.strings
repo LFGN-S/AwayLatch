@@ -69,3 +69,6 @@
 "advertisement" = "BLE Yayını";
 "elapsed" = "Geçen Onay Süresi";
 "missed_samples" = "Kaçırılan Tarama Sayısı";
+"today" = "Bugün";
+"yesterday" = "Dün";
+"quit_auth_unavailable" = "Kimlik doğrulanamıyor. AwayLatch açık kalacak.";

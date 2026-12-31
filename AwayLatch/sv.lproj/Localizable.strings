@@ -69,3 +69,6 @@
 "advertisement" = "BLE-annonsering";
 "elapsed" = "Faktisk bekräftelsetid";
 "missed_samples" = "Missade sökfönster";
+"today" = "I dag";
+"yesterday" = "I går";
+"quit_auth_unavailable" = "Autentisering är inte tillgänglig. AwayLatch fortsätter att köras.";

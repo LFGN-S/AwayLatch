@@ -69,3 +69,6 @@
 "advertisement" = "蓝牙广播";
 "elapsed" = "实际确认耗时";
 "missed_samples" = "失败采样次数";
+"today" = "今天";
+"yesterday" = "昨天";
+"quit_auth_unavailable" = "暂时无法验证身份，AwayLatch 将继续运行。";

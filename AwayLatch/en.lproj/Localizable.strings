@@ -69,3 +69,6 @@
 "advertisement" = "Advertisement";
 "elapsed" = "Elapsed Confirmation Time";
 "missed_samples" = "Missed Scan Windows";
+"today" = "Today";
+"yesterday" = "Yesterday";
+"quit_auth_unavailable" = "Authentication is unavailable. AwayLatch will stay open.";

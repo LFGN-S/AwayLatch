@@ -69,3 +69,6 @@
 "advertisement" = "BLE-annonsering";
 "elapsed" = "Faktisk bekreftelsestid";
 "missed_samples" = "Tapte skannevinduer";
+"today" = "I dag";
+"yesterday" = "I går";
+"quit_auth_unavailable" = "Godkjenning er ikke tilgjengelig. AwayLatch forblir åpen.";

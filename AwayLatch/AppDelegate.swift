@@ -1,6 +1,5 @@
 import Cocoa
 import LocalAuthentication
-import Quartz
 import ServiceManagement
 import UserNotifications
 
@@ -55,8 +54,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private struct Departure {
         let uuid: UUID
         let name: String
-        let evidence: DepartureEvidence
-        var reason: DepartureReason { evidence.reason }
+        let trigger: ActivityLog.Lock.Trigger
+        var reason: DepartureReason { trigger.reason }
     }
 
     private struct LockRequest {
@@ -74,7 +73,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private static let screenDidLock = Notification.Name("com.apple.screenIsLocked")
     private static let screenDidUnlock = Notification.Name("com.apple.screenIsUnlocked")
-    private static let confirmationOptions = [10, 60, 120, 180, 300]
     private static let confirmationKey = "departureConfirmationTime"
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let ble = BLE()
@@ -83,8 +81,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private let lockRSSIMenu = NSMenu()
     private let confirmationMenu = NSMenu()
     private let historyMenu = NSMenu()
-    private var cachedHistory: [ActivityLog.Lock]?
-    private var historyLoaded = false
+    private var cachedHistory: ActivityLog.History?
+    private var historyDay: Date?
+    private var readingHistory = false
+    private var historyDirty = false
     private var historyWindow: NSPanel?
     private let monitorMenuItem = NSMenuItem()
     private let statusHeader = StatusHeader(frame: .zero)
@@ -99,11 +99,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                                               target: self, action: #selector(toggleShowAllNearbyDevices(_:)))
     private lazy var showAllItem: NSMenuItem = {
         let button = showAllButton
-        button.font = .menuFont(ofSize: 0)
-        let size = button.fittingSize
+        // Use the system checkbox metrics to align its label with the menu text column.
+        button.controlSize = .small
+        button.attributedTitle = NSAttributedString(string: button.title, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+        button.sizeToFit()
+        let size = button.frame.size
+        let x = 30 - (button.cell?.titleRect(forBounds: button.bounds).minX ?? 18)
         let height = max(24, size.height + 4)
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: size.width + 28, height: height))
-        button.frame = NSRect(x: 12, y: (height - size.height) / 2, width: size.width, height: size.height)
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: x + size.width + 14, height: height))
+        button.setFrameOrigin(NSPoint(x: x, y: (height - size.height) / 2))
         view.addSubview(button)
 
         let item = NSMenuItem(title: button.title, action: nil, keyEquivalent: "")
@@ -139,7 +143,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 $0.processIdentifier != current.processIdentifier && !$0.isTerminated &&
                 ($0.isFinishedLaunching || $0.processIdentifier < current.processIdentifier)
             }) { return }
-            migratePreferences(.standard, from: "com.shawnrain.BLELock", to: bundleIdentifier)
         }
         let application = NSApplication.shared
         let delegate = AppDelegate()
@@ -164,7 +167,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 rebuildDeviceMenu()
             }
         } else if menu === historyMenu {
-            populateHistory(cachedHistory)
             loadHistory()
         } else {
             let selectedTag: Int
@@ -215,7 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             return comparison == .orderedSame ? $0.uuidString < $1.uuidString : comparison == .orderedAscending
         }
         for uuid in selected {
-            let device = LEDeviceInfo(name: name(for: uuid), rssi: ble.monitoredRSSI[uuid], connected: connectedIDs.contains(uuid))
+            let device = LEDeviceInfo(name: name(for: uuid), rssi: ble.statusRSSI(for: uuid), connected: connectedIDs.contains(uuid))
             let item = NSMenuItem()
             configureDeviceItem(item, uuid: uuid, name: device.name, info: device)
             item.state = .on
@@ -333,14 +335,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let changed = ble.monitoredUUIDs.filter { uuid in
             guard let info = listedDevices[uuid] else { return false }
             return connectionChanged == uuid || displayedReady.contains(uuid) != ble.nearbyUUIDs.contains(uuid)
-                || (info.rssi == nil) != (ble.monitoredRSSI[uuid] == nil)
+                || (info.rssi == nil) != (ble.statusRSSI(for: uuid) == nil)
         }
         guard !changed.isEmpty else { return }
         displayedReady = ble.nearbyUUIDs
         let connected = Set(ble.connectedPeripherals().map(\.identifier))
         for uuid in changed {
             guard let old = listedDevices[uuid] else { continue }
-            listedDevices[uuid] = LEDeviceInfo(name: old.name, rssi: ble.monitoredRSSI[uuid],
+            listedDevices[uuid] = LEDeviceInfo(name: old.name, rssi: ble.statusRSSI(for: uuid),
                                                connected: connected.contains(uuid))
         }
         updatePairingRows()
@@ -362,7 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
         }
         guard isDeviceMenuOpen else { return }
-        let reading = isSelected && ble.isMonitoring ? ble.monitoredRSSI[device.uuid] : device.rssi
+        let reading = isSelected && ble.isMonitoring ? ble.statusRSSI(for: device.uuid) : device.rssi
         let snapshot = LEDeviceInfo(name: label, rssi: reading, connected: listedDevices[device.uuid]?.connected == true)
         guard updateNearbyDevice(device.uuid, info: snapshot), pairingRefreshTimer == nil else { return }
         // Nearby advertisements can arrive in bursts while AppKit is tracking the menu.
@@ -406,43 +408,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         updateMonitoringActivity()
         refreshSelectedRows()
         let title: String
-        let symbol: String?
-        let monitoring: Bool
+        var symbol: String?
+        var monitoring = false
         var color = NSColor.secondaryLabelColor
         var detailID: UUID?
         var countdownText = ""
         if ble.screenLocked {
             title = t("screen_locked")
             symbol = "lock.fill"
-            monitoring = false
-        } else if pendingLock != nil {
-            title = t(pendingLock?.waiting == true ? "waiting_lock" : "locking_screen")
+        } else if let pendingLock {
+            title = t(pendingLock.waiting ? "waiting_lock" : "locking_screen")
             symbol = "clock"
-            monitoring = false
             color = .systemOrange
-            detailID = pendingLock?.departures.first?.uuid
-        } else if ble.centralMgr.state == .unauthorized || ble.centralMgr.state == .poweredOff {
-            title = t(ble.centralMgr.state == .unauthorized ? "bluetooth_denied" : "bluetooth_off")
-            symbol = nil
-            monitoring = false
+            detailID = pendingLock.departures.first?.uuid
+        } else if ble.bluetoothState == .unauthorized || ble.bluetoothState == .poweredOff {
+            title = t(ble.bluetoothState == .unauthorized ? "bluetooth_denied" : "bluetooth_off")
             color = .systemRed
         } else if ble.monitoredUUIDs.isEmpty {
             title = t("device_not_set")
-            symbol = nil
-            monitoring = false
         } else if ble.suspended {
             title = t("paused")
-            symbol = nil
-            monitoring = false
-        } else if ble.centralMgr.state != .poweredOn {
+        } else if ble.bluetoothState != .poweredOn {
             title = t("bluetooth_unavailable")
-            symbol = nil
-            monitoring = false
             color = .systemRed
-        } else if ble.lockRSSI == ble.LOCK_DISABLED {
+        } else if ble.lockRSSI == BLE.disabledThreshold {
             title = t("automatic_lock_disabled")
-            symbol = nil
-            monitoring = false
         } else if let countdown = ble.displayedCountdown {
             let seconds = countdown.seconds
             title = String(format: t(seconds == 1 ? "locking_in_second" : "locking_in_seconds"), seconds)
@@ -451,23 +441,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             color = .systemOrange
             detailID = countdown.uuid
             if (1...5).contains(seconds) { countdownText = String(format: t("countdown"), seconds) }
-        } else if failedLock != nil {
+        } else if let failedLock {
             title = t("lock_not_confirmed")
-            symbol = nil
-            monitoring = false
             color = .systemRed
-            detailID = failedLock?.departures.first?.uuid
+            detailID = failedLock.departures.first?.uuid
         } else if ble.nearbyUUIDs.isEmpty {
             title = ble.monitoredUUIDs.count == 1 ? t("waiting_for_device")
                 : String(format: t("waiting_devices"), ble.monitoredUUIDs.count)
-            symbol = nil
-            monitoring = false
             color = .systemYellow
             if ble.monitoredUUIDs.count == 1 { detailID = ble.monitoredUUIDs.first }
         } else {
             title = ble.monitoredUUIDs.count == 1 ? t("monitoring")
                 : String(format: t("monitoring_devices"), ble.nearbyUUIDs.count, ble.monitoredUUIDs.count)
-            symbol = nil
             monitoring = true
             color = .systemGreen
             if ble.monitoredUUIDs.count == 1 { detailID = ble.monitoredUUIDs.first }
@@ -484,7 +469,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusHeader.update(title, detail: detail, color: color)
         guard monitorMenuItem.title != title else { return }
         monitorMenuItem.title = title
-        let needsPermission = ble.centralMgr.state == .unauthorized && !ble.screenLocked && pendingLock == nil
+        let needsPermission = ble.bluetoothState == .unauthorized && !ble.screenLocked && pendingLock == nil
         if needsPermission || monitorMenuItem.view == nil {
             monitorMenuItem.view = needsPermission ? nil : statusHeader
         }
@@ -504,7 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc private func openBluetoothPrivacy() {
-        guard ble.centralMgr.state == .unauthorized else { return }
+        guard ble.bluetoothState == .unauthorized else { return }
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"),
               NSWorkspace.shared.open(url) else {
             showError("bluetooth_instructions")
@@ -528,11 +513,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return label
     }
 
-    func deviceDidLeave(_ uuid: UUID, evidence: DepartureEvidence) {
-        requestLock(Departure(uuid: uuid, name: name(for: uuid), evidence: evidence))
+    func devicesDidLeave(_ events: [BLE.Departure]) {
+        guard !events.isEmpty else { return }
+        let departures = events.map { event in
+            let name = name(for: event.uuid)
+            let trigger = ActivityLog.Lock.Trigger(device: shortLabel(name, uuid: event.uuid),
+                                                   reason: event.reason, signal: event.evidence)
+            return Departure(uuid: event.uuid, name: name, trigger: trigger)
+        }
+        requestLock(departures)
     }
 
-    private func requestLock(_ departure: Departure? = nil) {
+    private func requestLock(_ departures: [Departure]) {
         if isScreenLocked() {
             updateScreenState(true)
             return
@@ -540,15 +532,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         // KVO delivery can lag behind an incoming Bluetooth event.
         checkSaverState()
         guard var request = pendingLock else {
-            startLock(departure.map { [$0] } ?? [])
+            startLock(departures)
             return
         }
-        guard let departure, !request.departures.contains(where: { $0.uuid == departure.uuid }),
-              request.afterSaverExit?.contains(where: { $0.uuid == departure.uuid }) != true else { return }
+        var known = Set(request.departures.map(\.uuid))
+        if let queued = request.afterSaverExit { known.formUnion(queued.map(\.uuid)) }
+        let additions = departures.filter { known.insert($0.uuid).inserted }
+        guard !additions.isEmpty else { return }
         if request.afterSaverExit != nil {
-            request.afterSaverExit?.append(departure)
+            request.afterSaverExit?.append(contentsOf: additions)
         } else {
-            request.departures.append(departure)
+            request.departures.append(contentsOf: additions)
         }
         pendingLock = request
     }
@@ -731,15 +725,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func saveOutcome(_ request: LockRequest, confirmed: Bool) {
-        guard let departure = request.departures.first else { return }
-        let triggers = request.departures.map {
-            ActivityLog.Lock.Trigger(device: shortLabel($0.name, uuid: $0.uuid), evidence: $0.evidence)
-        }
-        let mixed = request.departures.contains { $0.reason != departure.reason }
-        ActivityLog.record(.init(date: Date(), device: triggers.map(\.device).joined(separator: ", "),
-                                 reason: mixed ? "mixed" : departure.reason.rawValue, confirmed: confirmed,
-                                 retried: request.retried, usingSaver: request.usingSaver, triggers: triggers))
-        loadHistory()
+        guard !request.departures.isEmpty else { return }
+        ActivityLog.record(.init(date: Date(), confirmed: confirmed, retried: request.retried,
+                                 usingSaver: request.usingSaver, triggers: request.departures.map(\.trigger)))
+        loadHistory(afterWrite: true)
     }
 
     private func isScreenLocked() -> Bool {
@@ -903,57 +892,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private func showError(_ key: String) {
         let alert = NSAlert()
         alert.messageText = t(key)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         alert.runModal()
     }
 
-    // Read on the serial log queue before the submenu opens. The cache contains
-    // records, not titles, so the day boundaries and relative dates stay current.
-    private func loadHistory() {
-        ActivityLog.history { [weak self] records in
-            guard let self, !self.historyLoaded || self.cachedHistory != records else { return }
-            self.historyLoaded = true
-            self.cachedHistory = records
-            self.populateHistory(records)
+    private func loadHistory(afterWrite: Bool = false) {
+        if readingHistory {
+            historyDirty = historyDirty || afterWrite
+            return
+        }
+        readingHistory = true
+        ActivityLog.history(reusing: afterWrite ? nil : cachedHistory) { [weak self] snapshot in
+            guard let self else { return }
+            self.readingHistory = false
+            if self.historyDirty {
+                self.historyDirty = false
+                self.loadHistory(afterWrite: true)
+                return
+            }
+            let day = Calendar.current.startOfDay(for: Date())
+            if self.historyDay != day || self.cachedHistory?.records != snapshot?.records {
+                self.historyDay = day
+                self.populateHistory(snapshot?.records)
+            }
+            self.cachedHistory = snapshot
         }
     }
 
-    private func historyReason(_ reason: String) -> String {
-        switch reason {
-        case "mixed": return [t("history_away"), t("history_lost")].joined(separator: " / ")
-        case "lost": return t("history_lost")
-        default: return t("history_away")
-        }
+    private func historyReason(_ reason: DepartureReason) -> String {
+        t(reason == .lost ? "history_lost" : "history_away")
     }
 
-    private func populateHistory(_ cached: [ActivityLog.Lock]?) {
+    private func populateHistory(_ records: [ActivityLog.Lock]?, loading: Bool = false) {
         historyMenu.removeAllItems()
         defer {
             historyMenu.addItem(.separator())
             historyMenu.addItem(withTitle: t("show_logs"), action: #selector(showLogs), keyEquivalent: "").target = self
         }
-        let cutoff = Date().addingTimeInterval(-ActivityLog.retention)
-        let records = cached?.filter { $0.date >= cutoff } ?? []
-        guard let first = records.first else {
-            let key = !historyLoaded ? "loading_history" : (cached == nil ? "history_failed" : "no_history")
+        guard let records, let first = records.first?.triggers.first else {
+            let key = loading ? "loading_history" : (records == nil ? "history_failed" : "no_history")
             historyMenu.addItem(.sectionHeader(title: t(key)))
             return
         }
 
-        let singleDevice = records.allSatisfy {
-            $0.device == first.device && $0.reason != "mixed" &&
-                ($0.triggers.map { $0.count == 1 } ?? !$0.device.contains(", "))
-        }
+        let singleDevice = records.allSatisfy { $0.triggers.count == 1 && $0.triggers.first?.device == first.device }
         if singleDevice {
             historyMenu.addItem(.sectionHeader(title: compactName(first.device)))
             historyMenu.addItem(.separator())
         }
         let calendar = Calendar.current
-        let day = DateFormatter()
-        day.dateStyle = .medium
-        let time = DateFormatter()
-        time.timeStyle = .short
-        let times = records.map { time.string(from: $0.date) }
+        let times = records.map { $0.date.formatted(date: .omitted, time: .shortened) }
         let digits = NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .regular)
         let style = NSMutableParagraphStyle()
         let width = times.map { ($0 as NSString).size(withAttributes: [.font: digits]).width }.max() ?? 0
@@ -962,12 +950,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         for (record, clock) in zip(records, times) {
             let date = calendar.startOfDay(for: record.date)
             if date != previousDay {
-                day.doesRelativeDateFormatting = calendar.isDateInToday(date) || calendar.isDateInYesterday(date)
-                historyMenu.addItem(.sectionHeader(title: day.string(from: date)))
+                let label = calendar.isDateInToday(date) ? t("today") : calendar.isDateInYesterday(date)
+                    ? t("yesterday") : date.formatted(date: .abbreviated, time: .omitted)
+                historyMenu.addItem(.sectionHeader(title: label))
                 previousDay = date
             }
-            var parts = [historyReason(record.reason)]
-            if !singleDevice { parts.append(compactName(record.device)) }
+            let reasons = Set(record.triggers.map(\.reason))
+            let summary = [DepartureReason.away, .lost].filter(reasons.contains).map(historyReason)
+            var parts = [summary.joined(separator: " / ")]
+            if !singleDevice { parts.append(compactName(record.triggers.map(\.device).joined(separator: ", "))) }
             if !record.confirmed {
                 parts.append(t("history_unconfirmed"))
             } else if record.retried {
@@ -991,75 +982,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         name.count > 30 ? String(name.prefix(26)) + "…" : name
     }
 
-    private func detailText(for record: ActivityLog.Lock) -> NSAttributedString {
-        let text = NSMutableAttributedString()
-        let style = NSMutableParagraphStyle()
-        style.tabStops = [NSTextTab(textAlignment: .right, location: 336)]
-        style.paragraphSpacing = 5
-        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+    private func historyDetail(_ record: ActivityLog.Lock, available: NSSize) -> NSView {
+        let grid = NSGridView()
+        grid.columnSpacing = 26
+        grid.rowSpacing = 6
+        grid.rowAlignment = .firstBaseline
+        let width = max(1, available.width - 44)
         func line(_ title: String, _ value: String, warning: Bool = false) {
-            text.append(NSAttributedString(string: title + "\t", attributes: [
-                .font: NSFont.systemFont(ofSize: NSFont.systemFontSize), .foregroundColor: NSColor.secondaryLabelColor
-            ]))
-            text.append(NSAttributedString(string: value + "\n", attributes: [
-                .font: font, .foregroundColor: warning ? NSColor.systemRed : NSColor.labelColor
-            ]))
+            let label = NSTextField(labelWithString: title)
+            label.textColor = .secondaryLabelColor
+            let field = NSTextField(labelWithString: value)
+            field.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+            field.alignment = .right
+            field.isSelectable = true
+            if warning { field.textColor = .systemRed }
+            grid.addRow(with: [label, field])
         }
-        func device(_ name: String, reason: String) {
-            text.append(NSAttributedString(string: "\n" + name + "\n", attributes: [
-                .font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize), .foregroundColor: NSColor.labelColor
-            ]))
-            line(t("reason"), historyReason(reason))
-        }
-        line(t("result_time"), DateFormatter.localizedString(from: record.date, dateStyle: .medium, timeStyle: .medium))
+        line(t("result_time"), record.date.formatted(date: .abbreviated, time: .standard))
         line(t("result"), t(record.confirmed ? "confirmed" : "history_unconfirmed"), warning: !record.confirmed)
         line(t("retry"), t(record.retried ? "yes" : "no"))
-        if let saver = record.usingSaver {
-            line(t("lock_method"), t(saver ? "screen_saver" : "direct_lock"))
+        line(t("lock_method"), t(record.usingSaver ? "screen_saver" : "direct_lock"))
+        for trigger in record.triggers {
+            let heading = NSTextField(labelWithString: trigger.device)
+            heading.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+            heading.lineBreakMode = .byTruncatingMiddle
+            heading.toolTip = trigger.device
+            heading.widthAnchor.constraint(lessThanOrEqualToConstant: min(width, 460)).isActive = true
+            let row = grid.addRow(with: [heading, NSGridCell.emptyContentView])
+            row.mergeCells(in: NSRange(location: 0, length: 2))
+            row.topPadding = 10
+            line(t("reason"), historyReason(trigger.reason))
+            guard let signal = trigger.signal else { continue }
+            line(t("last_rssi"), signalValue(signal.lastRSSI))
+            line(t("smoothed_rssi"), signalValue(signal.smoothedRSSI))
+            line(t("reading_age"), String(format: t("duration"), locale: Locale.current, signal.secondsSinceReading))
+            line(t("reading_source"), t(signal.connectedRead ? "connected_read" : "advertisement"))
+            line(t("lock_rssi"), signalValue(signal.threshold))
+            line(t("departure_confirmation_time"), String(format: t("seconds"), signal.confirmationSeconds))
+            line(t("elapsed"), String(format: t("duration"), locale: Locale.current, signal.elapsed))
+            line(t("missed_samples"), String(signal.failedSamples))
         }
-        if let triggers = record.triggers, !triggers.isEmpty {
-            for trigger in triggers {
-                let evidence = trigger.evidence
-                device(trigger.device, reason: evidence.reason.rawValue)
-                line(t("last_rssi"), signalValue(evidence.lastRSSI))
-                line(t("smoothed_rssi"), signalValue(evidence.smoothedRSSI))
-                line(t("reading_age"), String(format: t("duration"), locale: Locale.current, evidence.secondsSinceReading))
-                line(t("reading_source"), t(evidence.connectedRead ? "connected_read" : "advertisement"))
-                line(t("lock_rssi"), signalValue(evidence.threshold))
-                line(t("departure_confirmation_time"), String(format: t("seconds"), evidence.confirmationSeconds))
-                line(t("elapsed"), String(format: t("duration"), locale: Locale.current, evidence.elapsed))
-                line(t("missed_samples"), String(evidence.failedSamples))
-            }
-        } else {
-            device(record.device, reason: record.reason)
-        }
-        text.deleteCharacters(in: NSRange(location: text.length - 1, length: 1))
-        text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
-        return text
+        grid.column(at: 0).xPlacement = .leading
+        grid.column(at: 1).xPlacement = .trailing
+        let size = grid.fittingSize
+        grid.frame = NSRect(x: 20, y: 16, width: min(width, max(340, ceil(size.width))), height: ceil(size.height))
+        let content = NSView(frame: NSRect(origin: .zero, size: NSSize(width: grid.frame.width + 40, height: grid.frame.height + 32)))
+        content.addSubview(grid)
+        guard content.frame.height > available.height else { return content }
+
+        // Only very long multi-device events need a scroll container.
+        let bar = NSScroller.scrollerWidth(for: .regular, scrollerStyle: NSScroller.preferredScrollerStyle)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: content.frame.width + bar, height: available.height))
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.documentView = content
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: content.frame.height - scroll.contentSize.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        return scroll
     }
 
     @objc private func showHistoryDetail(_ sender: NSMenuItem) {
-        guard let record = sender.representedObject as? ActivityLog.Lock else { return }
-        let text = detailText(for: record)
-        let size = text.boundingRect(with: NSSize(width: 340, height: CGFloat.greatestFiniteMagnitude),
-                                     options: [.usesLineFragmentOrigin, .usesFontLeading])
-        let scrollbar = NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
-        let rect = NSRect(x: 0, y: 0, width: 386 + scrollbar, height: min(520, ceil(size.height) + 30))
-        let panel = historyWindow ?? NSPanel(contentRect: rect, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        guard let record = sender.representedObject as? ActivityLog.Lock,
+              let screen = statusItem.button?.window?.screen ?? NSScreen.main else { return }
+        let panel = historyWindow ?? NSPanel(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.title = t("lock_history")
-        panel.setContentSize(rect.size)
-        let scroll = NSTextView.scrollableTextView()
-        guard let view = scroll.documentView as? NSTextView else { return }
-        view.isEditable = false
-        view.textContainerInset = NSSize(width: 18, height: 14)
-        view.textStorage?.setAttributedString(text)
-        panel.contentView = scroll
-        if historyWindow == nil { panel.center() }
+        let bounds = screen.visibleFrame.insetBy(dx: 16, dy: 16)
+        let content = historyDetail(record, available: panel.contentRect(forFrameRect: bounds).size)
+        panel.setContentSize(content.frame.size)
+        panel.contentView = content
+        if !panel.isVisible {
+            panel.setFrameOrigin(NSPoint(x: bounds.midX - panel.frame.width / 2, y: bounds.midY - panel.frame.height / 2))
+        }
+        panel.setFrame(panel.constrainFrameRect(panel.frame, to: screen), display: true)
         historyWindow = panel
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
-        view.scrollToBeginningOfDocument(nil)
     }
 
     @objc private func showLogs() {
@@ -1068,7 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     #if DEBUG
     @objc private func testLock() {
-        requestLock()
+        requestLock([])
     }
     #endif
 
@@ -1083,9 +1081,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         guard !authenticatingQuit else { return .terminateLater }
         let context = LAContext()
-        var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            return .terminateNow
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isSystemPoweringOff else { return }
+                self.showError("quit_auth_unavailable")
+            }
+            return .terminateCancel
         }
         authenticatingQuit = true
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: t("auth_to_quit")) { success, evaluateError in
@@ -1096,7 +1097,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     self.isQuittingValidated = true
                 } else if let error = evaluateError as NSError?, error.code != LAError.userCancel.rawValue {
                     let alert = NSAlert(error: error)
-                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.activate()
                     alert.runModal()
                 }
                 NSApplication.shared.reply(toApplicationShouldTerminate: success)
@@ -1116,7 +1117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func updateSettingTitles() {
-        let threshold = ble.lockRSSI == ble.LOCK_DISABLED ? t("off") : signalValue(ble.lockRSSI)
+        let threshold = ble.lockRSSI == BLE.disabledThreshold ? t("off") : signalValue(ble.lockRSSI)
         let seconds = String(format: t("seconds"), Int(ble.confirmationTime))
         let items = [(lockRSSIItem, t("lock_rssi"), threshold), (confirmationItem, t("departure_confirmation_time"), seconds)]
         let font = NSFont.menuFont(ofSize: 0)
@@ -1132,14 +1133,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    private func addConfirmationOptions() {
-        for seconds in Self.confirmationOptions {
-            let label = String(format: t("seconds"), seconds)
-            let item = confirmationMenu.addItem(withTitle: label, action: #selector(setConfirmationTime(_:)), keyEquivalent: "")
+    private func addOptions(to menu: NSMenu, values: [Int], title: (Int) -> String, action: Selector) {
+        menu.delegate = self
+        for value in values {
+            let item = menu.addItem(withTitle: title(value), action: action, keyEquivalent: "")
             item.target = self
-            item.tag = seconds
+            item.tag = value
         }
-        confirmationMenu.delegate = self
     }
 
     private func constructMenu() {
@@ -1154,21 +1154,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         lockRSSIItem.title = t("lock_rssi")
         lockRSSIItem.submenu = lockRSSIMenu
         mainMenu.addItem(lockRSSIItem)
-        lockRSSIMenu.delegate = self
-        for rssi in BLE.thresholds {
-            let item = lockRSSIMenu.addItem(withTitle: signalValue(rssi), action: #selector(setLockRSSI(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = rssi
-        }
+        addOptions(to: lockRSSIMenu, values: BLE.thresholds, title: signalValue, action: #selector(setLockRSSI(_:)))
         lockRSSIMenu.addItem(.separator())
         let disabled = lockRSSIMenu.addItem(withTitle: t("disabled"), action: #selector(setLockRSSI(_:)), keyEquivalent: "")
         disabled.target = self
-        disabled.tag = ble.LOCK_DISABLED
+        disabled.tag = BLE.disabledThreshold
 
         confirmationItem.title = t("departure_confirmation_time")
         confirmationItem.submenu = confirmationMenu
         mainMenu.addItem(confirmationItem)
-        addConfirmationOptions()
+        addOptions(to: confirmationMenu, values: BLE.confirmationOptions,
+                   title: { String(format: t("seconds"), $0) }, action: #selector(setConfirmationTime(_:)))
         mainMenu.addItem(.separator())
 
         let screensaver = mainMenu.addItem(withTitle: t("use_screensaver_to_lock"), action: #selector(toggleUseScreensaver(_:)), keyEquivalent: "")
@@ -1182,7 +1178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         mainMenu.addItem(.separator())
         mainMenu.addItem(withTitle: t("lock_history"), action: nil, keyEquivalent: "").submenu = historyMenu
         historyMenu.delegate = self
-        populateHistory(nil)
+        populateHistory(nil, loading: true)
         loadHistory()
 
         #if DEBUG
@@ -1195,47 +1191,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusItem.menu = mainMenu
     }
 
-    private static func migratePreferences(_ prefs: UserDefaults, from oldDomain: String, to newDomain: String) {
-        let migrated = "didMigrateBLELockPreferences"
-        let current = prefs.persistentDomain(forName: newDomain) ?? [:]
-        guard current[migrated] as? Bool != true else { return }
-
-        var previous = prefs.persistentDomain(forName: oldDomain) ?? [:]
-        if previous["devices"] == nil, let device = previous["device"] as? String {
-            previous["devices"] = [device]
-        }
-        previous[confirmationKey] = previous[confirmationKey] ?? previous["lockDelay"]
-        let keys = ["devices", "selectedDeviceNames", "lockRSSI", confirmationKey,
-                    "screensaver", "showAllNearbyDevices"]
-        for key in keys where current[key] == nil {
-            if let value = previous[key] {
-                prefs.set(value, forKey: key)
-            }
-        }
-        // Preserve a legacy opt-in once. Later changes belong to System Settings.
-        if current["launchAtLogin"] == nil, previous["launchAtLogin"] as? Bool == true,
-           SMAppService.mainApp.status == .notRegistered {
-            do { try SMAppService.mainApp.register() }
-            catch { appLog.error("Could not migrate login item. Code=\((error as NSError).code)") }
-        }
-        prefs.set(true, forKey: migrated)
-    }
-
     private func restoreMonitoringPreferences() {
-        let lockRSSI = prefs.integer(forKey: "lockRSSI")
-        if lockRSSI == ble.LOCK_DISABLED {
-            ble.lockRSSI = lockRSSI
-        } else if lockRSSI != 0 {
-            let clamped = min(-60, max(-80, lockRSSI))
-            ble.lockRSSI = BLE.thresholds.min { abs($0 - clamped) < abs($1 - clamped) } ?? -70
-            if ble.lockRSSI != lockRSSI { prefs.set(ble.lockRSSI, forKey: "lockRSSI") }
-        }
-        let saved = prefs.integer(forKey: Self.confirmationKey)
-        let bounded = min(300, max(10, saved))
-        ble.confirmationTime = Double(Self.confirmationOptions.min { abs($0 - bounded) < abs($1 - bounded) } ?? 10)
-        if saved != 0, saved != Int(ble.confirmationTime) {
-            prefs.set(Int(ble.confirmationTime), forKey: Self.confirmationKey)
-        }
+        let threshold = prefs.integer(forKey: "lockRSSI")
+        ble.lockRSSI = threshold == BLE.disabledThreshold || BLE.thresholds.contains(threshold)
+            ? threshold : BLE.defaultThreshold
+        let seconds = prefs.integer(forKey: Self.confirmationKey)
+        ble.confirmationTime = Double(BLE.confirmationOptions.contains(seconds) ? seconds : BLE.defaultConfirmation)
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
